@@ -45,7 +45,7 @@ public static class Endpoints
                     return new CameraResponse(
                         row.Id,
                         row.Name,
-                        WorkerMapping.MapKind(row.Location),
+                        WorkerMapping.ResolveKind(row.Id, row.Role, row.Location, settings.CameraKinds),
                         WorkerMapping.MapStatus(row.Connected, lastSeen, now, settings.StatusMaxAge),
                         lastSeen,
                         "/api/video/" + row.Id + "/index.m3u8");

@@ -46,6 +46,7 @@ public sealed class CatStreamSettings
     public string? ConnectionString { get; init; }
     public string MediaMtxBaseUrl { get; init; } = DefaultMediaMtxBaseUrl;
     public IReadOnlySet<string> VideoCameraIds { get; init; } = new HashSet<string>(StringComparer.Ordinal);
+    public IReadOnlyDictionary<string, string> CameraKinds { get; init; } = new Dictionary<string, string>(StringComparer.Ordinal);
     public TimeSpan? StatusMaxAge { get; init; } = TimeSpan.FromSeconds(DefaultStatusMaxAgeSeconds);
     public IReadOnlyList<string> CorsOrigins { get; init; } = [];
     public string? WebRoot { get; init; }
@@ -67,6 +68,7 @@ public sealed class CatStreamSettings
         }
 
         var videoIds = ParseIdList(Pick(configuration, "CATSTREAM_CAMERA_IDS", "CatStream:CameraIds") ?? DefaultCameraIds);
+        var cameraKinds = ParseCameraKinds(Pick(configuration, "CATSTREAM_CAMERA_KINDS", "CatStream:CameraKinds"));
         var statusMaxAge = ParseStatusMaxAge(Pick(configuration, "CATSTREAM_STATUS_MAX_AGE_SECONDS", "CatStream:StatusMaxAgeSeconds"));
         var origins = ParseOrigins(Pick(configuration, "CATSTREAM_CORS_ORIGINS", "CatStream:CorsOrigins"));
         var auth = LoadAuth(configuration);
@@ -80,6 +82,7 @@ public sealed class CatStreamSettings
             ConnectionString = connection,
             MediaMtxBaseUrl = mediaMtx.TrimEnd('/'),
             VideoCameraIds = videoIds,
+            CameraKinds = cameraKinds,
             StatusMaxAge = statusMaxAge,
             CorsOrigins = origins,
             WebRoot = webRootFound ? webRoot : null,
@@ -199,6 +202,38 @@ public sealed class CatStreamSettings
         }
 
         return set;
+    }
+
+    private static IReadOnlyDictionary<string, string> ParseCameraKinds(string? text)
+    {
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (text is null)
+        {
+            return map;
+        }
+
+        foreach (var entry in text.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var eq = entry.IndexOf('=');
+            if (eq <= 0 || eq == entry.Length - 1)
+            {
+                throw new InvalidOperationException("CATSTREAM_CAMERA_KINDS entries must be id=kind.");
+            }
+
+            var id = entry[..eq].Trim();
+            var kind = WorkerMapping.NormalizeKind(entry[(eq + 1)..]);
+            if (!ProxyPath.IsCameraId(id) || kind is null)
+            {
+                throw new InvalidOperationException("CATSTREAM_CAMERA_KINDS entries must be id=food, id=water, or id=room.");
+            }
+
+            if (!map.TryAdd(id, kind))
+            {
+                throw new InvalidOperationException("CATSTREAM_CAMERA_KINDS lists an id more than once.");
+            }
+        }
+
+        return map;
     }
 
     private static bool TryUseWebRoot(string? configured, out string resolved)

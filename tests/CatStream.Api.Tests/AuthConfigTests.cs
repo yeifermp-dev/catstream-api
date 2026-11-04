@@ -284,6 +284,17 @@ public class AuthConfigTests
     }
 
     [Fact]
+    public void CameraKindOverridesUseIdAndKind()
+    {
+        var kinds = CatStreamSettings.Load(Config(("CatStream:CameraKinds", "cam0=room, cam2=water")));
+        Assert.Equal("room", kinds.CameraKinds["cam0"]);
+        Assert.Equal("water", kinds.CameraKinds["cam2"]);
+        Assert.Empty(CatStreamSettings.Load(Config()).CameraKinds);
+        Assert.Throws<InvalidOperationException>(() => CatStreamSettings.Load(Config(("CATSTREAM_CAMERA_KINDS", "cam0=kitchen"))));
+        Assert.Throws<InvalidOperationException>(() => CatStreamSettings.Load(Config(("CATSTREAM_CAMERA_KINDS", "cam0=room,cam0=food"))));
+    }
+
+    [Fact]
     public void ListenAddressDefaultsToLoopbackAndRejectsOtherHosts()
     {
         Assert.Equal("http://127.0.0.1:5080", BindAddress.Resolve(null, null));

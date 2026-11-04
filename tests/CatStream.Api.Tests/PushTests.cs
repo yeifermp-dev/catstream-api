@@ -169,6 +169,43 @@ public class PushTests
     }
 
     [Fact]
+    public async Task PresentEventsAreNotPushedByDefault()
+    {
+        await _postgres.ResetAsync();
+        await SeedCamerasAsync();
+        await using var connection = Open();
+        await connection.ExecuteAsync(
+            """
+            ALTER TABLE events DROP CONSTRAINT IF EXISTS events_activity_check;
+            ALTER TABLE events ADD CONSTRAINT events_activity_check
+                CHECK (activity IN ('eating', 'drinking', 'present'));
+            """);
+        try
+        {
+            var at = Utc(2026, 11, 4, 16, 0, 0);
+            await SetCursorAsync(at.AddHours(-1), Guid.Empty);
+            await InsertEventAsync(Guid.Parse("00000000-0000-4000-8000-000000000030"), "cam1", "CatA", "present", at);
+            await InsertEventAsync(Guid.Parse("00000000-0000-4000-8000-000000000031"), "cam1", "CatA", "eating", at.AddMinutes(20));
+            await RegisterAsync(SampleToken);
+            await using var poller = Poller();
+            await poller.Notifier.PollAsync(CancellationToken.None);
+            var sent = Messages(Assert.Single(poller.Handler.Sends));
+            Assert.Equal(1, sent.GetArrayLength());
+            Assert.Equal("CatA is eating", sent[0].GetProperty("body").GetString());
+        }
+        finally
+        {
+            await connection.ExecuteAsync(
+                """
+                DELETE FROM events WHERE activity = 'present';
+                ALTER TABLE events DROP CONSTRAINT IF EXISTS events_activity_check;
+                ALTER TABLE events ADD CONSTRAINT events_activity_check
+                    CHECK (activity IN ('eating', 'drinking'));
+                """);
+        }
+    }
+
+    [Fact]
     public async Task SenderBatchesReceiptsAndDisablesUnknownTokens()
     {
         await _postgres.ResetAsync();
