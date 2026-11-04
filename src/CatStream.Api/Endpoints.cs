@@ -162,6 +162,8 @@ public static class Endpoints
             }
         });
 
+        PushEndpoints.Map(api);
+
         api.MapGet("/video/{cameraId}/{**path}", async (
             string cameraId,
             string path,

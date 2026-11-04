@@ -230,6 +230,60 @@ public class AuthConfigTests
     }
 
     [Fact]
+    public void PushStaysOffUntilItIsConfigured()
+    {
+        var defaults = CatStreamSettings.Load(Config());
+        Assert.False(defaults.MigrateOnStartup);
+        Assert.False(defaults.Push.Enabled);
+        Assert.Equal(["eating"], defaults.Push.Activities.OrderBy(activity => activity, StringComparer.Ordinal));
+        Assert.Empty(defaults.Push.CameraIds);
+        Assert.Equal(TimeSpan.FromSeconds(PushSettings.DefaultMinIntervalSeconds), defaults.Push.MinInterval);
+        Assert.Equal(TimeSpan.FromSeconds(PushSettings.DefaultPollSeconds), defaults.Push.PollInterval);
+        Assert.Equal(TimeSpan.FromSeconds(PushSettings.DefaultReceiptDelaySeconds), defaults.Push.ReceiptDelay);
+        Assert.Null(defaults.Push.ExpoAccessToken);
+        Assert.False(PushSchema.IsMigrateCommand([]));
+        Assert.True(PushSchema.IsMigrateCommand(["migrate"]));
+
+        var enabled = CatStreamSettings.Load(Config(
+            ("CATSTREAM_MIGRATE", "true"),
+            ("CATSTREAM_PUSH_ENABLED", "true"),
+            ("CATSTREAM_PUSH_ACTIVITIES", "drinking, eating"),
+            ("CatStream:PushCameras", "cam2,cam1"),
+            ("CATSTREAM_PUSH_MIN_INTERVAL_SECONDS", "0"),
+            ("CATSTREAM_PUSH_POLL_SECONDS", "5"),
+            ("CATSTREAM_PUSH_RECEIPT_DELAY_SECONDS", "0"),
+            ("CATSTREAM_EXPO_ACCESS_TOKEN", "expo-token-placeholder")));
+        Assert.True(enabled.MigrateOnStartup);
+        Assert.True(enabled.Push.Enabled);
+        Assert.Equal(["drinking", "eating"], enabled.Push.Activities.OrderBy(activity => activity, StringComparer.Ordinal));
+        Assert.Equal(["cam1", "cam2"], enabled.Push.CameraIds.OrderBy(id => id, StringComparer.Ordinal));
+        Assert.Equal(TimeSpan.Zero, enabled.Push.MinInterval);
+        Assert.Equal(TimeSpan.FromSeconds(5), enabled.Push.PollInterval);
+        Assert.Equal(TimeSpan.Zero, enabled.Push.ReceiptDelay);
+        Assert.Equal("expo-token-placeholder", enabled.Push.ExpoAccessToken);
+
+        Assert.Null(CatStreamSettings.Load(Config(("CATSTREAM_EXPO_ACCESS_TOKEN", "<EXPO_ACCESS_TOKEN>"))).Push.ExpoAccessToken);
+        Assert.Throws<InvalidOperationException>(() => CatStreamSettings.Load(Config(("CATSTREAM_PUSH_ACTIVITIES", "sleeping"))));
+        Assert.Throws<InvalidOperationException>(() => CatStreamSettings.Load(Config(("CATSTREAM_PUSH_CAMERAS", "bad id"))));
+        Assert.Throws<InvalidOperationException>(() => CatStreamSettings.Load(Config(("CATSTREAM_PUSH_POLL_SECONDS", "0"))));
+        Assert.Throws<InvalidOperationException>(() => CatStreamSettings.Load(Config(("CATSTREAM_PUSH_ENABLED", "yes"))));
+    }
+
+    [Fact]
+    public void ExpoPushTokenShapeIsLimitedToTheDocumentedForms()
+    {
+        Assert.True(ExpoPushToken.IsToken("ExponentPushToken[abcdefghijklmnopqrstuv]"));
+        Assert.True(ExpoPushToken.IsToken("ExpoPushToken[abcdefghijklmnopqrstuv]"));
+        Assert.True(ExpoPushToken.IsPlatform("ios"));
+        Assert.True(ExpoPushToken.IsPlatform("android"));
+        Assert.False(ExpoPushToken.IsToken("ExponentPushToken[]"));
+        Assert.False(ExpoPushToken.IsToken("ExponentPushToken[short]"));
+        Assert.False(ExpoPushToken.IsToken("not-a-token"));
+        Assert.False(ExpoPushToken.IsPlatform("web"));
+        Assert.False(ExpoPushToken.IsPlatform("iOS"));
+    }
+
+    [Fact]
     public void ListenAddressDefaultsToLoopbackAndRejectsOtherHosts()
     {
         Assert.Equal("http://127.0.0.1:5080", BindAddress.Resolve(null, null));

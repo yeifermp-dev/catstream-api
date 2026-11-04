@@ -37,6 +37,9 @@ public sealed class PostgresFixture : IAsyncLifetime
         var sqlPath = Path.Combine(AppContext.BaseDirectory, "Fixtures", "001_init.sql");
         var sql = await File.ReadAllTextAsync(sqlPath);
         await connection.ExecuteAsync(sql);
+        await using var dataSource = NpgsqlDataSource.Create(ConnectionString);
+        await PushSchema.ApplyAsync(dataSource);
+        await ResetAsync();
     }
 
     public Task DisposeAsync() => Task.CompletedTask;
@@ -45,11 +48,20 @@ public sealed class PostgresFixture : IAsyncLifetime
     {
         await using var connection = new NpgsqlConnection(ConnectionString);
         await connection.OpenAsync();
-        await connection.ExecuteAsync("TRUNCATE events, camera_status, cameras;");
+        await connection.ExecuteAsync(
+            """
+            TRUNCATE push_tickets, push_sent, push_tokens;
+            UPDATE push_state SET initialized = false, cursor_at = NULL, cursor_id = NULL WHERE id = 1;
+            TRUNCATE events, camera_status, cameras;
+            """);
     }
 }
 
-public class ApiIntegrationTests : IClassFixture<PostgresFixture>
+[CollectionDefinition("postgres")]
+public sealed class PostgresCollection : ICollectionFixture<PostgresFixture>;
+
+[Collection("postgres")]
+public class ApiIntegrationTests
 {
     private readonly PostgresFixture _postgres;
 
