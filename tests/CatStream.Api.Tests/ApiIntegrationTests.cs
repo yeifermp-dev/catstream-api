@@ -49,7 +49,11 @@ public sealed class PostgresFixture : IAsyncLifetime
     }
 }
 
-public class ApiIntegrationTests : IClassFixture<PostgresFixture>
+[CollectionDefinition("postgres")]
+public sealed class PostgresCollection : ICollectionFixture<PostgresFixture>;
+
+[Collection("postgres")]
+public class ApiIntegrationTests
 {
     private readonly PostgresFixture _postgres;
 
