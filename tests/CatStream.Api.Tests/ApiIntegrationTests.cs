@@ -5,6 +5,8 @@ using Dapper;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Npgsql;
@@ -230,6 +232,8 @@ public class ApiIntegrationTests : IClassFixture<PostgresFixture>
 
         var cameras = await client.GetAsync("/api/cameras");
         Assert.Equal(HttpStatusCode.Unauthorized, cameras.StatusCode);
+        Assert.Equal("application/json", cameras.Content.Headers.ContentType?.MediaType);
+        Assert.Equal("unauthorized", (await ReadAsync(cameras)).GetProperty("error").GetString());
 
         var video = await client.GetAsync("/api/video/cam1/index.m3u8");
         Assert.Equal(HttpStatusCode.Unauthorized, video.StatusCode);
@@ -237,9 +241,17 @@ public class ApiIntegrationTests : IClassFixture<PostgresFixture>
         var preflight = new HttpRequestMessage(HttpMethod.Options, "/api/cameras");
         preflight.Headers.Add("Origin", "https://app.example.com");
         preflight.Headers.Add("Access-Control-Request-Method", "GET");
+        preflight.Headers.Add("Access-Control-Request-Headers", "authorization,cf-access-token,CF-Access-Client-Id,CF-Access-Client-Secret");
         var cors = await client.SendAsync(preflight);
         Assert.Equal(HttpStatusCode.NoContent, cors.StatusCode);
         Assert.Equal("https://app.example.com", cors.Headers.GetValues("Access-Control-Allow-Origin").Single());
+        Assert.DoesNotContain("*", cors.Headers.GetValues("Access-Control-Allow-Origin").Single(), StringComparison.Ordinal);
+        Assert.Equal("true", cors.Headers.GetValues("Access-Control-Allow-Credentials").Single());
+        var allowHeaders = string.Join(',', cors.Headers.GetValues("Access-Control-Allow-Headers"));
+        Assert.Contains("authorization", allowHeaders, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("cf-access-token", allowHeaders, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("cf-access-client-id", allowHeaders, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("cf-access-client-secret", allowHeaders, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -253,7 +265,38 @@ public class ApiIntegrationTests : IClassFixture<PostgresFixture>
         using var client = factory.CreateClient();
 
         Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/health")).StatusCode);
-        Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync("/api/events")).StatusCode);
+        var denied = await client.GetAsync("/api/events");
+        Assert.Equal(HttpStatusCode.Unauthorized, denied.StatusCode);
+        Assert.Equal("application/json", denied.Content.Headers.ContentType?.MediaType);
+        Assert.Equal("unauthorized", (await ReadAsync(denied)).GetProperty("error").GetString());
+    }
+
+    [Fact]
+    public async Task WebRootDoesNotChangeAHealthyDatabaseCheck()
+    {
+        var root = Directory.CreateTempSubdirectory("catstream-web-").FullName;
+        ApiFactory? factory = null;
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(root, "index.html"), "<!doctype html><title>index</title>");
+            factory = CreateFactory(_postgres.ConnectionString, ("CATSTREAM_WEB_ROOT", root));
+            using var client = factory.CreateClient();
+            var health = await client.GetAsync("/health");
+            Assert.Equal(HttpStatusCode.OK, health.StatusCode);
+            Assert.Equal("application/json", health.Content.Headers.ContentType?.MediaType);
+            var body = await ReadAsync(health);
+            Assert.Equal("ok", body.GetProperty("status").GetString());
+            Assert.Equal("ok", body.GetProperty("database").GetString());
+        }
+        finally
+        {
+            if (factory is not null)
+            {
+                await factory.DisposeAsync();
+            }
+
+            Directory.Delete(root, true);
+        }
     }
 
     private static ApiFactory CreateFactory(string connectionString, params (string Key, string? Value)[] extra)
@@ -296,10 +339,14 @@ public class ApiIntegrationTests : IClassFixture<PostgresFixture>
 public sealed class ApiFactory : WebApplicationFactory<Program>
 {
     private readonly Dictionary<string, string?> _settings;
+    private readonly HttpMessageHandler? _cloudflareHandler;
+    private readonly List<string>? _warnings;
 
-    public ApiFactory(Dictionary<string, string?> settings)
+    public ApiFactory(Dictionary<string, string?> settings, HttpMessageHandler? cloudflareHandler = null, List<string>? warnings = null)
     {
         _settings = settings;
+        _cloudflareHandler = cloudflareHandler;
+        _warnings = warnings;
     }
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
@@ -309,6 +356,83 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
             if (value is not null)
             {
                 builder.UseSetting(key, value);
+            }
+        }
+
+        var cloudflareHandler = _cloudflareHandler;
+        var warnings = _warnings;
+        if (cloudflareHandler is null && warnings is null)
+        {
+            return;
+        }
+
+        builder.ConfigureTestServices(services =>
+        {
+            if (cloudflareHandler is not null)
+            {
+                var existing = services.Single(descriptor => descriptor.ServiceType == typeof(CloudflareAccessValidator));
+                services.Remove(existing);
+                services.AddSingleton(sp => new CloudflareAccessValidator(
+                    new HttpClient(cloudflareHandler, disposeHandler: false),
+                    sp.GetRequiredService<CatStreamSettings>().Auth,
+                    sp.GetRequiredService<ILogger<CloudflareAccessValidator>>()));
+            }
+
+            if (warnings is not null)
+            {
+                services.AddSingleton<ILoggerProvider>(new WarningLoggerProvider(warnings));
+            }
+        });
+    }
+
+    private sealed class WarningLoggerProvider : ILoggerProvider
+    {
+        private readonly List<string> _warnings;
+
+        public WarningLoggerProvider(List<string> warnings)
+        {
+            _warnings = warnings;
+        }
+
+        public ILogger CreateLogger(string categoryName)
+        {
+            return new WarningLogger(_warnings);
+        }
+
+        public void Dispose()
+        {
+        }
+
+        private sealed class WarningLogger : ILogger
+        {
+            private readonly List<string> _warnings;
+
+            public WarningLogger(List<string> warnings)
+            {
+                _warnings = warnings;
+            }
+
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull
+            {
+                return null;
+            }
+
+            public bool IsEnabled(LogLevel logLevel)
+            {
+                return logLevel >= LogLevel.Warning;
+            }
+
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            {
+                if (logLevel < LogLevel.Warning)
+                {
+                    return;
+                }
+
+                lock (_warnings)
+                {
+                    _warnings.Add(formatter(state, exception));
+                }
             }
         }
     }

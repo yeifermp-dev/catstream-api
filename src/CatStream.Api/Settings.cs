@@ -25,6 +25,8 @@ public sealed class CatStreamSettings
     public IReadOnlySet<string> VideoCameraIds { get; init; } = new HashSet<string>(StringComparer.Ordinal);
     public TimeSpan? StatusMaxAge { get; init; } = TimeSpan.FromSeconds(DefaultStatusMaxAgeSeconds);
     public IReadOnlyList<string> CorsOrigins { get; init; } = [];
+    public string? WebRoot { get; init; }
+    public bool WebRootMissing { get; init; }
     public AuthSettings Auth { get; init; } = AuthSettings.Disabled;
 
     public static CatStreamSettings Load(IConfiguration configuration)
@@ -43,6 +45,8 @@ public sealed class CatStreamSettings
         var statusMaxAge = ParseStatusMaxAge(Pick(configuration, "CATSTREAM_STATUS_MAX_AGE_SECONDS", "CatStream:StatusMaxAgeSeconds"));
         var origins = ParseOrigins(Pick(configuration, "CATSTREAM_CORS_ORIGINS", "CatStream:CorsOrigins"));
         var auth = LoadAuth(configuration);
+        var webRootConfigured = Pick(configuration, "CATSTREAM_WEB_ROOT", "CatStream:WebRoot");
+        var webRootFound = TryUseWebRoot(webRootConfigured, out var webRoot);
 
         return new CatStreamSettings
         {
@@ -51,8 +55,35 @@ public sealed class CatStreamSettings
             VideoCameraIds = videoIds,
             StatusMaxAge = statusMaxAge,
             CorsOrigins = origins,
+            WebRoot = webRootFound ? webRoot : null,
+            WebRootMissing = webRootConfigured is not null && !webRootFound,
             Auth = auth,
         };
+    }
+
+    private static bool TryUseWebRoot(string? configured, out string resolved)
+    {
+        resolved = "";
+        if (configured is null)
+        {
+            return false;
+        }
+
+        try
+        {
+            var full = Path.GetFullPath(configured);
+            if (!Directory.Exists(full))
+            {
+                return false;
+            }
+
+            resolved = full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            return resolved.Length > 0;
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException or IOException)
+        {
+            return false;
+        }
     }
 
     public static AuthSettings LoadAuth(IConfiguration configuration)

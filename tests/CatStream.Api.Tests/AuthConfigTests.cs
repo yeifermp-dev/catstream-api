@@ -1,8 +1,10 @@
 using System.Net;
 using System.Security.Cryptography;
 using CatStream.Api;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Primitives;
 using Microsoft.IdentityModel.JsonWebTokens;
 using Microsoft.IdentityModel.Tokens;
 using Npgsql;
@@ -117,6 +119,8 @@ public class AuthConfigTests
         });
         Assert.False(await validator.IsValidAsync(wrongAudience, CancellationToken.None));
         Assert.False(await validator.IsValidAsync(null, CancellationToken.None));
+        Assert.False(await validator.IsValidAsync("not a jwt", CancellationToken.None));
+        Assert.False(await validator.IsValidAsync("aaa.bbb", CancellationToken.None));
 
         var disabled = new CloudflareAccessValidator(
             new HttpClient(handler),
@@ -139,6 +143,90 @@ public class AuthConfigTests
 
         const string standard = "Host=127.0.0.1;Port=5432;Username=catstream;Password=catstream;Database=catstream_test";
         Assert.Equal(standard, ConnectionStrings.Normalize(standard));
+    }
+
+    [Fact]
+    public void WebRootUsesTheEnvironmentVariableOrTheAlias()
+    {
+        var dir = Directory.CreateTempSubdirectory("catstream-web-root-");
+        var other = Directory.CreateTempSubdirectory("catstream-web-alias-");
+        try
+        {
+            var fromEnv = CatStreamSettings.Load(Config(("CATSTREAM_WEB_ROOT", dir.FullName + Path.DirectorySeparatorChar)));
+            Assert.False(fromEnv.WebRootMissing);
+            Assert.Equal(Path.TrimEndingDirectorySeparator(dir.FullName), fromEnv.WebRoot);
+
+            var fromAlias = CatStreamSettings.Load(Config(("CatStream:WebRoot", other.FullName)));
+            Assert.Equal(Path.TrimEndingDirectorySeparator(other.FullName), fromAlias.WebRoot);
+
+            var envWins = CatStreamSettings.Load(Config(
+                ("CATSTREAM_WEB_ROOT", dir.FullName),
+                ("CatStream:WebRoot", other.FullName)));
+            Assert.Equal(Path.TrimEndingDirectorySeparator(dir.FullName), envWins.WebRoot);
+
+            var missing = CatStreamSettings.Load(Config(("CATSTREAM_WEB_ROOT", Path.Combine(dir.FullName, "missing"))));
+            Assert.Null(missing.WebRoot);
+            Assert.True(missing.WebRootMissing);
+
+            var file = Path.Combine(dir.FullName, "file.txt");
+            File.WriteAllText(file, "x");
+            var notDir = CatStreamSettings.Load(Config(("CATSTREAM_WEB_ROOT", file)));
+            Assert.Null(notDir.WebRoot);
+            Assert.True(notDir.WebRootMissing);
+
+            var unset = CatStreamSettings.Load(Config());
+            Assert.Null(unset.WebRoot);
+            Assert.False(unset.WebRootMissing);
+        }
+        finally
+        {
+            dir.Delete(true);
+            other.Delete(true);
+        }
+    }
+
+    [Fact]
+    public void CorsRejectsAWildcardOrigin()
+    {
+        var error = Assert.Throws<InvalidOperationException>(() => CatStreamSettings.Load(Config(
+            ("CATSTREAM_CORS_ORIGINS", "*"))));
+        Assert.Contains("origin", error.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void AccessTokenPrefersTheOriginAssertionHeader()
+    {
+        var headers = new HeaderDictionary
+        {
+            ["cf-access-token"] = "client-token",
+            ["Cf-Access-Jwt-Assertion"] = "assertion-token",
+        };
+        Assert.Equal("assertion-token", AccessToken.Read(headers));
+
+        var clientOnly = new HeaderDictionary
+        {
+            ["cf-access-token"] = " client-token ",
+        };
+        Assert.Equal("client-token", AccessToken.Read(clientOnly));
+
+        var duplicated = new HeaderDictionary
+        {
+            ["Cf-Access-Jwt-Assertion"] = new StringValues(["one", "two"]),
+            ["cf-access-token"] = "client-token",
+        };
+        Assert.Null(AccessToken.Read(duplicated));
+        Assert.Null(AccessToken.Read(new HeaderDictionary()));
+    }
+
+    [Fact]
+    public void ApiErrorNamesCoverAuthAndClientFailures()
+    {
+        Assert.Equal("unauthorized", ApiErrors.NameFor(StatusCodes.Status401Unauthorized));
+        Assert.Equal("unauthorized", ApiErrors.NameFor(StatusCodes.Status403Forbidden));
+        Assert.Equal("not_found", ApiErrors.NameFor(StatusCodes.Status404NotFound));
+        Assert.Equal("bad_request", ApiErrors.NameFor(StatusCodes.Status400BadRequest));
+        Assert.Null(ApiErrors.NameFor(StatusCodes.Status500InternalServerError));
+        Assert.Null(ApiErrors.NameFor(StatusCodes.Status200OK));
     }
 
     [Fact]

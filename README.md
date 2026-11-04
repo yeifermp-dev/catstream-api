@@ -43,8 +43,10 @@ Values wrapped as `<PLACEHOLDER>` in `src/CatStream.Api/appsettings.json` are ig
 | `CatStream__CameraIds` | same | ASP.NET alias. |
 | `CATSTREAM_STATUS_MAX_AGE_SECONDS` | `30` | Heartbeat older than this is `offline`. `0` trusts the `connected` flag. |
 | `CatStream__StatusMaxAgeSeconds` | same | ASP.NET alias. |
-| `CATSTREAM_CORS_ORIGINS` | empty (no browser origins) | Comma-separated absolute origins, for a future Expo web app. |
+| `CATSTREAM_CORS_ORIGINS` | empty (CORS off) | Optional comma-separated absolute origins. Same-origin needs none. `*` is rejected. |
 | `CatStream__CorsOrigins` | same | ASP.NET alias. |
+| `CATSTREAM_WEB_ROOT` | unset | Directory of an Expo web export (`index.html`, other `.html` routes, `_expo/`). Missing directories are ignored after a warning. |
+| `CatStream__WebRoot` | same | ASP.NET alias, lower priority than `CATSTREAM_WEB_ROOT`. |
 | `CATSTREAM_ENTRA_ENABLED` | auto | `true` or `false`. When unset, Entra turns on only if a tenant id and a client id or audience are set. |
 | `CatStream__EntraEnabled` | same | ASP.NET alias. |
 | `AZURE_TENANT_ID` | unset | Entra tenant id. |
@@ -59,6 +61,32 @@ Values wrapped as `<PLACEHOLDER>` in `src/CatStream.Api/appsettings.json` are ig
 | `CatStream__CloudflareAccessAud` | same | ASP.NET alias. |
 
 The listen port is **5080** on **127.0.0.1**. Startup refuses any other host. Logs are structured JSON on stdout.
+
+## Web app
+
+Set `CATSTREAM_WEB_ROOT` to the Expo web export directory (the folder that contains `index.html`). `CatStream__WebRoot` is the lower-priority alias. The API and the web app are then served from this process, on one origin.
+
+When the variable is unset, no files are served from disk and existing routes stay as they are. When it is set but the directory does not exist, startup logs a warning and the process still serves only the API.
+
+When the directory exists, `UseDefaultFiles` and `UseStaticFiles` serve that folder. `GET /` uses `index.html`. `GET /events` serves `events.html` when that file exists, and `index.html` otherwise. The same rule applies to other extensionless GET and HEAD paths. Content types come from the file extension.
+
+`GET /api/...` and `GET /health` are never replaced by the web shell. An unknown `/api/...` path still returns the API's JSON 404, `{ "error": "not_found" }`.
+
+HTML responses use `Cache-Control: no-cache`. Files under `_expo/static/` and other files whose names contain a long hexadecimal hash use `Cache-Control: public, max-age=31536000, immutable`.
+
+Static files are not behind the Entra check or the origin's Cloudflare Access JWT check. Cloudflare Access in front of the tunnel already admits the browser to the hostname, and the app has to download the shell before it can sign in and call `/api`. `/api` keeps whatever authentication is configured. `/health` stays anonymous.
+
+CORS stays off unless `CATSTREAM_CORS_ORIGINS` is set. Same-origin requests do not need it. When origins are configured, only those exact origins are allowed, credentials are allowed, and a wildcard is never used. The allowed request headers are `authorization`, `cf-access-token`, `CF-Access-Client-Id`, and `CF-Access-Client-Secret`.
+
+The deploy job rewrites `/etc/catstream-api/env` and does not set `CATSTREAM_WEB_ROOT`. A systemd drop-in keeps the value across deploys:
+
+```ini
+# /etc/systemd/system/catstream-api.service.d/web-root.conf
+[Service]
+Environment=CATSTREAM_WEB_ROOT=/opt/catstream-web
+```
+
+Reload systemd and restart the service after adding it. The service account has to be able to read the directory. The unit hides home directories, so put the export on a path such as `/opt/catstream-web`.
 
 ## Deploy
 
@@ -139,7 +167,7 @@ ingress:
 
 1. **Edge only (default).** Entra and the Cloudflare Access JWT check are off. Put Cloudflare Access in front of the tunnel. This process trusts that path and does not inspect tokens.
 2. **Microsoft Entra ID.** Set `AZURE_TENANT_ID` and `AZURE_CLIENT_ID` or `AZURE_AUDIENCE` (or set `CATSTREAM_ENTRA_ENABLED=true` with those values). The API validates the bearer JWT with Microsoft.Identity.Web. Other routes then require `Authorization: Bearer`.
-3. **Cloudflare Access JWT.** Set `CATSTREAM_CF_ACCESS_TEAM` and `CATSTREAM_CF_ACCESS_AUD`. The API validates `Cf-Access-Jwt-Assertion` against `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`.
+3. **Cloudflare Access JWT.** Set `CATSTREAM_CF_ACCESS_TEAM` and `CATSTREAM_CF_ACCESS_AUD`. Access forwards the application JWT to the origin in `Cf-Access-Jwt-Assertion`. Non-browser clients send that same JWT in `cf-access-token`, and this process accepts that header too. When both headers are present, only `Cf-Access-Jwt-Assertion` is validated, so the second header cannot replace the token Access attached. The `CF_Authorization` cookie and query strings are not accepted. Validation requires the team issuer (`https://<team>.cloudflareaccess.com`), the configured audience, a signature checked against `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`, and a current lifetime. Malformed tokens are rejected.
 4. **Both.** When both are configured, a request must pass both checks.
 
 ## HTTP API
@@ -148,13 +176,15 @@ JSON, camelCase.
 
 - `GET /health`
 - `GET /api/cameras`
-- `GET /api/events?limit=50&before=<ISO-8601>&cameraId=<id>` (`limit` defaults to 50, maximum 200)
+- `GET /api/events?limit=50&before=<ISO-8601>&cameraId=<id>` (`limit` defaults to 50, maximum 200). Events are sorted by `startedAt` descending. `before` is exclusive: a row is included only when `startedAt` is strictly earlier than that timestamp.
 - `GET /api/stats/daily?date=YYYY-MM-DD&tz=<IANA>`
 - `GET /api/video/{cameraId}/{path}` proxies MediaMTX HLS playlists and segments
 
 Camera `name` comes from `cameras.name`. `kind` is `food` or `water` when `cameras.location` contains that word (the earlier word wins if both appear). A location with neither word returns `kind: null`. `status` is `online` when `camera_status.connected` is true and `updated_at` is within `CATSTREAM_STATUS_MAX_AGE_SECONDS` (default 30). A false `connected` flag or an older heartbeat is `offline`. No status row is `unknown`. `lastSeenAt` is `camera_status.updated_at`. `CATSTREAM_CAMERA_IDS` limits which cameras are listed and which HLS paths are proxied.
 
-`events.cat` and `events.activity` (`eating` or `drinking`) are returned as stored. `label` is the lowercase `<cat>_<activity>` form. Daily eating and drinking counts group those columns for events whose `started_at` falls on the requested calendar date in the given IANA timezone.
+`events.cat` and `events.activity` (`eating` or `drinking`) are returned as stored. `label` is the lowercase `<cat>_<activity>` form. `confidence` is a number from 0 to 1, or null. Daily eating and drinking counts group those columns for events whose `started_at` falls on the requested calendar date in the given IANA timezone.
+
+`/api` error responses use a small JSON body. Authentication failures return `{ "error": "unauthorized" }` for 401 and 403. An unknown `/api` path returns `{ "error": "not_found" }`. A malformed `/api` request returns `{ "error": "bad_request" }` when the handler does not already include a more specific reason. Validation failures keep that short reason in the same `error` field, for example `limit must be between 1 and 200`.
 
 `hlsUrl` is relative, for example `/api/video/cam1/index.m3u8`. Playlist references are rewritten so a browser or app that resolves a relative segment, or an absolute MediaMTX URL, still requests it through this proxy.
 
@@ -168,7 +198,7 @@ That file is the vision worker migration `migrations/001_init.sql`, applied at w
 - `events (id uuid, camera_id, cat, activity, started_at, ended_at, duration_seconds, confidence, created_at)`
 - `camera_status (camera_id, connected, fps, mode, model_loaded, updated_at)`
 
-The worker stores eating and drinking sessions only. `confidence` and `endedAt` are JSON null when the worker stored null. This service does not migrate the worker database.
+The worker stores eating and drinking sessions only. `confidence` is a number from 0 to 1, or null when the worker stored null. `endedAt` is JSON null when the worker stored null. This service does not migrate the worker database.
 
 ## Tests
 

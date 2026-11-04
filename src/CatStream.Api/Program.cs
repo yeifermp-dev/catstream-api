@@ -52,7 +52,14 @@ if (settings.CorsOrigins.Count > 0)
     builder.Services.AddCors(options =>
     {
         options.AddDefaultPolicy(policy =>
-            policy.WithOrigins([.. settings.CorsOrigins]).AllowAnyHeader().AllowAnyMethod());
+            policy.WithOrigins([.. settings.CorsOrigins])
+                .WithHeaders(
+                    "authorization",
+                    "cf-access-token",
+                    "CF-Access-Client-Id",
+                    "CF-Access-Client-Secret")
+                .AllowAnyMethod()
+                .AllowCredentials());
     });
 }
 
@@ -84,6 +91,11 @@ if (settings.Auth.EntraEnabled)
             context.HandleResponse();
             context.Response.StatusCode = StatusCodes.Status401Unauthorized;
             await context.Response.WriteAsJsonAsync(new { error = "unauthorized" });
+        };
+        options.Events.OnForbidden = async context =>
+        {
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            await context.Response.WriteAsJsonAsync(new { error = "unauthorized" }, context.HttpContext.RequestAborted);
         };
     });
 }
@@ -132,10 +144,16 @@ app.UseExceptionHandler(new ExceptionHandlerOptions
     },
 });
 
+app.UseJsonApiErrors();
 if (settings.CorsOrigins.Count > 0)
 {
     app.UseCors();
 }
+
+// The shell is anonymous. Cloudflare Access already gates the hostname, and the
+// browser has to load it before the app can sign in and call /api.
+app.UseCatStreamWeb(settings);
+
 if (settings.Auth.EntraEnabled)
 {
     app.UseAuthentication();
@@ -152,7 +170,7 @@ if (settings.Auth.CloudflareEnabled)
         }
 
         var validator = context.RequestServices.GetRequiredService<CloudflareAccessValidator>();
-        var token = context.Request.Headers["Cf-Access-Jwt-Assertion"].FirstOrDefault();
+        var token = AccessToken.Read(context.Request.Headers);
         if (!await validator.IsValidAsync(token, context.RequestAborted))
         {
             context.Response.StatusCode = StatusCodes.Status401Unauthorized;

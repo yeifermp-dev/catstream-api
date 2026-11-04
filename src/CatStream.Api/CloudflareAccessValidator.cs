@@ -26,7 +26,7 @@ public sealed class CloudflareAccessValidator
             return true;
         }
 
-        if (string.IsNullOrWhiteSpace(token))
+        if (string.IsNullOrWhiteSpace(token) || !IsCompactJwt(token))
         {
             return false;
         }
@@ -75,6 +75,40 @@ public sealed class CloudflareAccessValidator
             ClockSkew = TimeSpan.FromMinutes(1),
         });
         return result.IsValid;
+    }
+
+    private static bool IsCompactJwt(string token)
+    {
+        if (token.Length is < 20 or > 32768)
+        {
+            return false;
+        }
+
+        var dots = 0;
+        var current = 0;
+        foreach (var c in token)
+        {
+            if (c == '.')
+            {
+                if (current == 0)
+                {
+                    return false;
+                }
+
+                dots++;
+                current = 0;
+                continue;
+            }
+
+            if (!char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_' or '='))
+            {
+                return false;
+            }
+
+            current++;
+        }
+
+        return dots == 2 && current > 0;
     }
 
     private async Task<IReadOnlyList<SecurityKey>> GetKeysAsync(bool force, CancellationToken cancellationToken)
