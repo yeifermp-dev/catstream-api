@@ -11,14 +11,13 @@ Type=simple
 User=__RUNNER_USER__
 Group=__RUNNER_GROUP__
 WorkingDirectory=/opt/catstream-api
-ExecStart=/usr/share/dotnet/dotnet /opt/catstream-api/CatStream.Api.dll
+ExecStart=/opt/catstream-api/CatStream.Api
 Restart=always
 RestartSec=2
 KillSignal=SIGINT
 TimeoutStopSec=20
 SyslogIdentifier=catstream-api
 Environment=ASPNETCORE_ENVIRONMENT=Production
-Environment=DOTNET_ROOT=/usr/share/dotnet
 Environment=DOTNET_PRINT_TELEMETRY_MESSAGE=false
 Environment=HOME=/var/lib/catstream-api
 EnvironmentFile=/etc/catstream-api/env

@@ -59,20 +59,23 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.x
+        env:
+          # The default install location is not writable by this runner.
+          # This directory is removed when the job ends. The service does not use it.
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet
 
       - name: Publish
         run: |
           set -euo pipefail
           rm -rf "${RUNNER_TEMP}/catstream-api-publish"
-          dotnet publish src/CatStream.Api/CatStream.Api.csproj -c Release -o "${RUNNER_TEMP}/catstream-api-publish" --nologo --self-contained false
-          test -f "${RUNNER_TEMP}/catstream-api-publish/CatStream.Api.dll"
+          dotnet publish src/CatStream.Api/CatStream.Api.csproj -c Release -r linux-x64 --self-contained true -o "${RUNNER_TEMP}/catstream-api-publish" --nologo
+          test -x "${RUNNER_TEMP}/catstream-api-publish/CatStream.Api"
 
       - name: Sync
         run: |
           set -euo pipefail
           rsync -a --delete "${RUNNER_TEMP}/catstream-api-publish/" /opt/catstream-api/
-          test -f /opt/catstream-api/CatStream.Api.dll
-          test -x /usr/share/dotnet/dotnet
+          test -x /opt/catstream-api/CatStream.Api
 
       - name: Write environment file
         env:

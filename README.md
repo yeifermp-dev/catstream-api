@@ -20,10 +20,10 @@ The process listens on `http://127.0.0.1:5080`. Check `GET /health`.
 ## Publish
 
 ```bash
-dotnet publish src/CatStream.Api/CatStream.Api.csproj -c Release -o /opt/catstream-api
+dotnet publish src/CatStream.Api/CatStream.Api.csproj -c Release -r linux-x64 --self-contained true -o /opt/catstream-api
 ```
 
-Run the published output with `/usr/share/dotnet/dotnet /opt/catstream-api/CatStream.Api.dll`. The deploy job does this publish and restart. See Deploy.
+Run the published apphost, `/opt/catstream-api/CatStream.Api`. The deploy job does this publish and restart. See Deploy.
 
 ## Environment
 
@@ -64,7 +64,7 @@ The listen port is **5080** on **127.0.0.1**. Startup refuses any other host. Lo
 
 A push to `main` runs the `test` job, then the `deploy` job on the same self-hosted runner (`[self-hosted, linux]`). A manual `workflow_dispatch` run from `main` does the same. Pull requests only run tests. Deploys share one concurrency group and wait their turn, so a restart is not cancelled mid-flight.
 
-The publish is framework-dependent (`--self-contained false`). `actions/setup-dotnet` installs .NET 10 into `/usr/share/dotnet` on this host, and the unit starts `/usr/share/dotnet/dotnet /opt/catstream-api/CatStream.Api.dll`. That runtime directory is already there for the test job, the deploy job installs it again before restart, and it persists between runs. A self-contained publish would copy the runtime into `/opt/catstream-api` on every deploy and is unnecessary here.
+The publish is self-contained for `linux-x64` (`-r linux-x64 --self-contained true`). `actions/setup-dotnet` installs the SDK into the job's temp directory (`DOTNET_INSTALL_DIR`), and that directory is removed when the job ends. The unit starts `/opt/catstream-api/CatStream.Api`, the apphost from that publish. The apphost includes the runtime, so the service keeps running after the SDK install is gone.
 
 ### One-time server setup
 
@@ -76,7 +76,7 @@ sudo bash deploy/setup-server.sh "$USER"
 
 The script creates `/opt/catstream-api` (owned by that user) and `/etc/catstream-api`, installs `deploy/catstream-api.service` and `deploy/catstream-api.sudoers` (the sudoers file is checked with `visudo -cf` before it is installed, then `visudo -c` checks the full configuration), and enables `catstream-api`. It does not start the process. The first deploy writes `/etc/catstream-api/env` and starts the service. Run the same command again after the unit or sudoers template changes. If the service is already active, the script restarts it.
 
-The unit runs as the account passed to the script, with `Restart=always`, `WorkingDirectory=/opt/catstream-api`, and `EnvironmentFile=/etc/catstream-api/env`. Sandboxing is `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, and a private `/tmp`. `HOME` is `/var/lib/catstream-api` (`StateDirectory=`) so the process still has a writable directory. `MemoryDenyWriteExecute` stays off so the .NET JIT can emit code. The env file is mode `600`, owned by root, and is not in git.
+The unit runs as the account passed to the script, with `ExecStart=/opt/catstream-api/CatStream.Api`, `Restart=always`, `WorkingDirectory=/opt/catstream-api`, and `EnvironmentFile=/etc/catstream-api/env`. Sandboxing is `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, and a private `/tmp`. `HOME` is `/var/lib/catstream-api` (`StateDirectory=`) so the process still has a writable directory. `MemoryDenyWriteExecute` stays off so the .NET JIT can emit code. The env file is mode `600`, owned by root, and is not in git.
 
 ### Secret and variables
 
