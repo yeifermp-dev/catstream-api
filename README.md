@@ -39,8 +39,10 @@ Values wrapped as `<PLACEHOLDER>` in `src/CatStream.Api/appsettings.json` are ig
 | `ConnectionStrings__Database` | unset | ASP.NET alias used when the two variables above are unset. |
 | `CATSTREAM_MEDIAMTX_BASE_URL` | `http://localhost:8888` | MediaMTX HLS origin. Never publish this port. |
 | `CatStream__MediaMtxBaseUrl` | same | ASP.NET alias, lower priority than `CATSTREAM_MEDIAMTX_BASE_URL`. |
-| `CATSTREAM_CAMERA_IDS` | `cam1,cam2` | Comma-separated allow-list for `/api/cameras` and the video proxy. |
+| `CATSTREAM_CAMERA_IDS` | `cam1,cam2` | Comma-separated allow-list for `/api/cameras` and the video proxy. Include `cam0` here when that camera is deployed. |
 | `CatStream__CameraIds` | same | ASP.NET alias. |
+| `CATSTREAM_CAMERA_KINDS` | empty | Optional `id=kind` overrides. Kind is otherwise taken from `role`, then `location`. |
+| `CatStream__CameraKinds` | same | ASP.NET alias. |
 | `CATSTREAM_STATUS_MAX_AGE_SECONDS` | `30` | Heartbeat older than this is `offline`. `0` trusts the `connected` flag. |
 | `CatStream__StatusMaxAgeSeconds` | same | ASP.NET alias. |
 | `CATSTREAM_CORS_ORIGINS` | empty (CORS off) | Optional comma-separated absolute origins. Same-origin needs none. `*` is rejected. |
@@ -180,9 +182,9 @@ JSON, camelCase.
 - `GET /api/stats/daily?date=YYYY-MM-DD&tz=<IANA>`
 - `GET /api/video/{cameraId}/{path}` proxies MediaMTX HLS playlists and segments
 
-Camera `name` comes from `cameras.name`. `kind` is `food` or `water` when `cameras.location` contains that word (the earlier word wins if both appear). A location with neither word returns `kind: null`. `status` is `online` when `camera_status.connected` is true and `updated_at` is within `CATSTREAM_STATUS_MAX_AGE_SECONDS` (default 30). A false `connected` flag or an older heartbeat is `offline`. No status row is `unknown`. `lastSeenAt` is `camera_status.updated_at`. `CATSTREAM_CAMERA_IDS` limits which cameras are listed and which HLS paths are proxied.
+Camera `name` comes from `cameras.name`. `kind` is `food`, `water`, or `room`. A `cameras.role` value of one of those words wins. Otherwise the earliest of those words in `cameras.location` wins. A location with none of them returns `kind: null`. `CATSTREAM_CAMERA_KINDS` overrides both, as comma-separated `id=kind` entries (`food`, `water`, or `room`). Kinds are not chosen from the camera id. `status` is `online` when `camera_status.connected` is true and `updated_at` is within `CATSTREAM_STATUS_MAX_AGE_SECONDS` (default 30). A false `connected` flag or an older heartbeat is `offline`. No status row is `unknown`. `lastSeenAt` is `camera_status.updated_at`. `CATSTREAM_CAMERA_IDS` limits which cameras are listed and which HLS paths are proxied.
 
-`events.cat` and `events.activity` (`eating` or `drinking`) are returned as stored. `label` is the lowercase `<cat>_<activity>` form. `confidence` is a number from 0 to 1, or null. Daily eating and drinking counts group those columns for events whose `started_at` falls on the requested calendar date in the given IANA timezone.
+`events.cat` and `events.activity` are returned as stored, including a room-view activity of `present`. `label` is the lowercase `<cat>_<activity>` form. `confidence` is a number from 0 to 1, or null. Daily eating and drinking counts group those columns for events whose `started_at` falls on the requested calendar date in the given IANA timezone. `present` rows are not included in either count, and a cat with only `present` rows is omitted.
 
 `/api` error responses use a small JSON body. Authentication failures return `{ "error": "unauthorized" }` for 401 and 403. An unknown `/api` path returns `{ "error": "not_found" }`. A malformed `/api` request returns `{ "error": "bad_request" }` when the handler does not already include a more specific reason. Validation failures keep that short reason in the same `error` field, for example `limit must be between 1 and 200`.
 
@@ -198,7 +200,7 @@ That file is the vision worker migration `migrations/001_init.sql`, applied at w
 - `events (id uuid, camera_id, cat, activity, started_at, ended_at, duration_seconds, confidence, created_at)`
 - `camera_status (camera_id, connected, fps, mode, model_loaded, updated_at)`
 
-The worker stores eating and drinking sessions only. `confidence` is a number from 0 to 1, or null when the worker stored null. `endedAt` is JSON null when the worker stored null. This service does not migrate the worker database.
+The worker stores eating and drinking sessions, and may store room-view `present` sessions. `confidence` is a number from 0 to 1, or null when the worker stored null. `endedAt` is JSON null when the worker stored null. This service does not migrate the worker database.
 
 ## Tests
 

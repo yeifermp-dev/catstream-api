@@ -11,9 +11,27 @@ public class WorkerMappingTests
     [InlineData("hallway", null)]
     [InlineData("food and water", "food")]
     [InlineData("water then food", "water")]
+    [InlineData("general room", "room")]
+    [InlineData("Room", "room")]
+    [InlineData("food room", "food")]
+    [InlineData("room water", "room")]
     public void KindComesFromLocation(string location, string? kind)
     {
         Assert.Equal(kind, WorkerMapping.MapKind(location));
+    }
+
+    [Fact]
+    public void KindPrefersAnOverrideThenRoleThenLocation()
+    {
+        var overrides = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["cam0"] = "room",
+        };
+
+        Assert.Equal("room", WorkerMapping.ResolveKind("cam0", "food", "water bowl", overrides));
+        Assert.Equal("room", WorkerMapping.ResolveKind("cam9", "room", "hallway", overrides));
+        Assert.Equal("food", WorkerMapping.ResolveKind("cam1", null, "food bowl", overrides));
+        Assert.Null(WorkerMapping.ResolveKind("cam3", "other", "hallway", overrides));
     }
 
     [Fact]
