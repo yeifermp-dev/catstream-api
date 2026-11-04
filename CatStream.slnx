@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/CatStream.Api/CatStream.Api.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/CatStream.Api.Tests/CatStream.Api.Tests.csproj" />
+  </Folder>
+</Solution>

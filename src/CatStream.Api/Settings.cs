@@ -1,0 +1,348 @@
+using Npgsql;
+
+namespace CatStream.Api;
+
+public sealed record AuthSettings(
+    bool EntraEnabled,
+    string? TenantId,
+    string? ClientId,
+    string? Audience,
+    bool CloudflareEnabled,
+    string? CloudflareTeamHost,
+    string? CloudflareAudience)
+{
+    public static AuthSettings Disabled { get; } = new(false, null, null, null, false, null, null);
+}
+
+public sealed class CatStreamSettings
+{
+    public const string DefaultMediaMtxBaseUrl = "http://localhost:8888";
+    public const string DefaultCameraIds = "cam1,cam2";
+    public const int DefaultStatusMaxAgeSeconds = 30;
+
+    public string? ConnectionString { get; init; }
+    public string MediaMtxBaseUrl { get; init; } = DefaultMediaMtxBaseUrl;
+    public IReadOnlySet<string> VideoCameraIds { get; init; } = new HashSet<string>(StringComparer.Ordinal);
+    public TimeSpan? StatusMaxAge { get; init; } = TimeSpan.FromSeconds(DefaultStatusMaxAgeSeconds);
+    public IReadOnlyList<string> CorsOrigins { get; init; } = [];
+    public AuthSettings Auth { get; init; } = AuthSettings.Disabled;
+
+    public static CatStreamSettings Load(IConfiguration configuration)
+    {
+        var connectionRaw = Pick(configuration, "DATABASE_URL", "CATSTREAM_CONNECTION_STRING", "ConnectionStrings:Database");
+        var connection = connectionRaw is null ? null : ConnectionStrings.Normalize(connectionRaw);
+
+        var mediaMtx = Pick(configuration, "CATSTREAM_MEDIAMTX_BASE_URL", "CatStream:MediaMtxBaseUrl")
+            ?? DefaultMediaMtxBaseUrl;
+        if (!Uri.TryCreate(mediaMtx, UriKind.Absolute, out var mediaMtxUri) || mediaMtxUri.Scheme is not ("http" or "https"))
+        {
+            throw new InvalidOperationException("CATSTREAM_MEDIAMTX_BASE_URL must be an absolute http or https URL.");
+        }
+
+        var videoIds = ParseIdList(Pick(configuration, "CATSTREAM_CAMERA_IDS", "CatStream:CameraIds") ?? DefaultCameraIds);
+        var statusMaxAge = ParseStatusMaxAge(Pick(configuration, "CATSTREAM_STATUS_MAX_AGE_SECONDS", "CatStream:StatusMaxAgeSeconds"));
+        var origins = ParseOrigins(Pick(configuration, "CATSTREAM_CORS_ORIGINS", "CatStream:CorsOrigins"));
+        var auth = LoadAuth(configuration);
+
+        return new CatStreamSettings
+        {
+            ConnectionString = connection,
+            MediaMtxBaseUrl = mediaMtx.TrimEnd('/'),
+            VideoCameraIds = videoIds,
+            StatusMaxAge = statusMaxAge,
+            CorsOrigins = origins,
+            Auth = auth,
+        };
+    }
+
+    public static AuthSettings LoadAuth(IConfiguration configuration)
+    {
+        var tenant = Pick(configuration, "AZURE_TENANT_ID", "AzureAd:TenantId");
+        var client = Pick(configuration, "AZURE_CLIENT_ID", "AzureAd:ClientId");
+        var audience = Pick(configuration, "AZURE_AUDIENCE", "AzureAd:Audience");
+        var entraFlag = Pick(configuration, "CATSTREAM_ENTRA_ENABLED", "CatStream:EntraEnabled");
+
+        bool entra;
+        if (entraFlag is null)
+        {
+            entra = tenant is not null && (client is not null || audience is not null);
+        }
+        else if (!bool.TryParse(entraFlag, out entra))
+        {
+            throw new InvalidOperationException("CATSTREAM_ENTRA_ENABLED must be true or false.");
+        }
+
+        if (entra && (tenant is null || (client is null && audience is null)))
+        {
+            throw new InvalidOperationException("Entra authentication requires a tenant id and a client id or audience.");
+        }
+
+        var team = Pick(configuration, "CATSTREAM_CF_ACCESS_TEAM", "CatStream:CloudflareAccessTeam");
+        var cloudflareAudience = Pick(configuration, "CATSTREAM_CF_ACCESS_AUD", "CatStream:CloudflareAccessAud");
+        if (team is null != cloudflareAudience is null)
+        {
+            throw new InvalidOperationException("Cloudflare Access requires both CATSTREAM_CF_ACCESS_TEAM and CATSTREAM_CF_ACCESS_AUD.");
+        }
+
+        string? teamHost = null;
+        var cloudflare = team is not null && cloudflareAudience is not null;
+        if (cloudflare)
+        {
+            teamHost = NormalizeTeamHost(team!);
+        }
+
+        return new AuthSettings(
+            entra,
+            entra ? tenant : null,
+            entra ? client : null,
+            entra ? audience ?? client : null,
+            cloudflare,
+            teamHost,
+            cloudflare ? cloudflareAudience : null);
+    }
+
+    private static IReadOnlySet<string> ParseIdList(string text)
+    {
+        var set = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var id in text.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (!ProxyPath.IsCameraId(id))
+            {
+                throw new InvalidOperationException("CATSTREAM_CAMERA_IDS contains an invalid id.");
+            }
+
+            set.Add(id);
+        }
+
+        if (set.Count == 0)
+        {
+            throw new InvalidOperationException("CATSTREAM_CAMERA_IDS is empty.");
+        }
+
+        return set;
+    }
+
+    private static TimeSpan? ParseStatusMaxAge(string? text)
+    {
+        var raw = text ?? DefaultStatusMaxAgeSeconds.ToString();
+        if (!int.TryParse(raw, out var seconds) || seconds < 0)
+        {
+            throw new InvalidOperationException("CATSTREAM_STATUS_MAX_AGE_SECONDS must be a non-negative number of seconds.");
+        }
+
+        return seconds == 0 ? null : TimeSpan.FromSeconds(seconds);
+    }
+
+    private static IReadOnlyList<string> ParseOrigins(string? text)
+    {
+        if (text is null)
+        {
+            return [];
+        }
+
+        var origins = new List<string>();
+        foreach (var origin in text.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (!Uri.TryCreate(origin, UriKind.Absolute, out var uri)
+                || uri.Scheme is not ("http" or "https")
+                || uri.AbsolutePath != "/"
+                || !string.IsNullOrEmpty(uri.Query))
+            {
+                throw new InvalidOperationException("CATSTREAM_CORS_ORIGINS entries must be absolute http or https origins.");
+            }
+
+            origins.Add(uri.GetLeftPart(UriPartial.Authority));
+        }
+
+        return origins;
+    }
+
+    private static string NormalizeTeamHost(string team)
+    {
+        var host = team.Trim();
+        if (host.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        {
+            host = host["https://".Length..];
+        }
+
+        host = host.TrimEnd('/');
+        if (!host.Contains('.'))
+        {
+            host += ".cloudflareaccess.com";
+        }
+
+        if (host.Contains('/') || host.Contains(':') || !host.EndsWith(".cloudflareaccess.com", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException("Cloudflare Access team must be a cloudflareaccess.com team name.");
+        }
+
+        return host.ToLowerInvariant();
+    }
+
+    private static string? Pick(IConfiguration configuration, params string[] keys)
+    {
+        foreach (var key in keys)
+        {
+            var value = configuration[key];
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                continue;
+            }
+
+            var trimmed = value.Trim();
+            if (trimmed.StartsWith('<') && trimmed.EndsWith('>'))
+            {
+                continue;
+            }
+
+            return trimmed;
+        }
+
+        return null;
+    }
+}
+
+public static class BindAddress
+{
+    public const string DefaultUrl = "http://127.0.0.1:5080";
+
+    public static void ApplyProcessDefault()
+    {
+        var resolved = Resolve(
+            Environment.GetEnvironmentVariable("ASPNETCORE_URLS"),
+            Environment.GetEnvironmentVariable("CATSTREAM_URLS"));
+        Environment.SetEnvironmentVariable("ASPNETCORE_URLS", resolved);
+    }
+
+    public static string Resolve(string? aspnetcoreUrls, string? dedicatedUrls)
+    {
+        var chosen = Clean(aspnetcoreUrls) ?? Clean(dedicatedUrls) ?? DefaultUrl;
+        if (!IsLoopbackOnly(chosen))
+        {
+            throw new InvalidOperationException("Refusing to listen outside localhost. Use http://127.0.0.1:5080.");
+        }
+
+        return chosen;
+    }
+
+    public static bool IsLoopbackOnly(string urls)
+    {
+        var any = false;
+        foreach (var part in urls.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            any = true;
+            if (!Uri.TryCreate(part, UriKind.Absolute, out var uri))
+            {
+                return false;
+            }
+
+            if (uri.Scheme is not ("http" or "https"))
+            {
+                return false;
+            }
+
+            if (uri.AbsolutePath is not "/" || !string.IsNullOrEmpty(uri.Query))
+            {
+                return false;
+            }
+
+            if (!uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase) && uri.Host != "127.0.0.1")
+            {
+                return false;
+            }
+        }
+
+        return any;
+    }
+
+    private static string? Clean(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return null;
+        }
+
+        var trimmed = value.Trim();
+        if (trimmed.StartsWith('<') && trimmed.EndsWith('>'))
+        {
+            return null;
+        }
+
+        return trimmed;
+    }
+}
+
+public static class ConnectionStrings
+{
+    public static string Normalize(string raw)
+    {
+        var trimmed = raw.Trim();
+        if (!trimmed.StartsWith("postgres://", StringComparison.OrdinalIgnoreCase)
+            && !trimmed.StartsWith("postgresql://", StringComparison.OrdinalIgnoreCase))
+        {
+            return trimmed;
+        }
+
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) || string.IsNullOrEmpty(uri.Host))
+        {
+            throw new InvalidOperationException("DATABASE_URL is not a valid postgres URL.");
+        }
+
+        var database = Uri.UnescapeDataString(uri.AbsolutePath.Trim('/'));
+        if (database.Length == 0 || database.Contains('/'))
+        {
+            throw new InvalidOperationException("DATABASE_URL is missing a database name.");
+        }
+
+        var builder = new NpgsqlConnectionStringBuilder
+        {
+            Host = uri.Host,
+            Port = uri.IsDefaultPort ? 5432 : uri.Port,
+            Database = database,
+        };
+
+        if (!string.IsNullOrEmpty(uri.UserInfo))
+        {
+            var info = uri.UserInfo.Split(':', 2);
+            builder.Username = Uri.UnescapeDataString(info[0]);
+            if (info.Length == 2)
+            {
+                builder.Password = Uri.UnescapeDataString(info[1]);
+            }
+        }
+
+        var query = uri.Query.TrimStart('?');
+        if (query.Length > 0)
+        {
+            foreach (var pair in query.Split('&', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var eq = pair.IndexOf('=');
+                var key = Uri.UnescapeDataString(eq < 0 ? pair : pair[..eq]);
+                var value = eq < 0 ? "" : Uri.UnescapeDataString(pair[(eq + 1)..]);
+                if (key.Equals("sslmode", StringComparison.OrdinalIgnoreCase))
+                {
+                    builder.SslMode = value.ToLowerInvariant() switch
+                    {
+                        "disable" => SslMode.Disable,
+                        "allow" => SslMode.Allow,
+                        "prefer" => SslMode.Prefer,
+                        "require" => SslMode.Require,
+                        "verify-ca" => SslMode.VerifyCA,
+                        "verify-full" => SslMode.VerifyFull,
+                        _ => throw new InvalidOperationException("DATABASE_URL has an unknown sslmode."),
+                    };
+                }
+                else if (key.Equals("timeout", StringComparison.OrdinalIgnoreCase) && int.TryParse(value, out var timeout))
+                {
+                    builder.Timeout = timeout;
+                }
+                else
+                {
+                    throw new InvalidOperationException("DATABASE_URL has an unsupported query parameter.");
+                }
+            }
+        }
+
+        return builder.ConnectionString;
+    }
+}
