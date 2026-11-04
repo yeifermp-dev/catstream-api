@@ -51,8 +51,11 @@ if (settings.CorsOrigins.Count > 0)
 {
     builder.Services.AddCors(options =>
     {
-        options.AddDefaultPolicy(policy =>
-            policy.WithOrigins([.. settings.CorsOrigins]).AllowAnyHeader().AllowAnyMethod());
+        options.AddPolicy(CatStreamCors.PolicyName, policy =>
+            policy.WithOrigins([.. settings.CorsOrigins])
+                .AllowCredentials()
+                .WithMethods(HttpMethods.Get, HttpMethods.Head, HttpMethods.Options)
+                .WithHeaders(CatStreamCors.RequestHeaders));
     });
 }
 
@@ -132,6 +135,22 @@ app.UseExceptionHandler(new ExceptionHandlerOptions
     },
 });
 
+app.UseStatusCodePages(async statusContext =>
+{
+    var response = statusContext.HttpContext.Response;
+    if (response.HasStarted || response.StatusCode is not (StatusCodes.Status400BadRequest or StatusCodes.Status401Unauthorized or StatusCodes.Status403Forbidden or StatusCodes.Status404NotFound))
+    {
+        return;
+    }
+
+    var error = response.StatusCode is StatusCodes.Status401Unauthorized or StatusCodes.Status403Forbidden
+        ? "unauthorized"
+        : response.StatusCode == StatusCodes.Status404NotFound
+            ? "not found"
+            : "bad request";
+    await response.WriteAsJsonAsync(new { error });
+});
+
 if (settings.CorsOrigins.Count > 0)
 {
     app.UseCors();
@@ -152,7 +171,9 @@ if (settings.Auth.CloudflareEnabled)
         }
 
         var validator = context.RequestServices.GetRequiredService<CloudflareAccessValidator>();
-        var token = context.Request.Headers["Cf-Access-Jwt-Assertion"].FirstOrDefault();
+        var token = CloudflareAccessValidator.SelectToken(
+            context.Request.Headers["Cf-Access-Jwt-Assertion"].FirstOrDefault(),
+            context.Request.Headers["cf-access-token"].FirstOrDefault());
         if (!await validator.IsValidAsync(token, context.RequestAborted))
         {
             context.Response.StatusCode = StatusCodes.Status401Unauthorized;

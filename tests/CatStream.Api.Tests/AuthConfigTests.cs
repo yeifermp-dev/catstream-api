@@ -87,6 +87,15 @@ public class AuthConfigTests
     }
 
     [Fact]
+    public void AccessTokenHeaderIsUsedOnlyWhenTheAssertionIsAbsent()
+    {
+        Assert.Equal("assertion-token", CloudflareAccessValidator.SelectToken(" assertion-token ", "other-token"));
+        Assert.Equal("access-token", CloudflareAccessValidator.SelectToken(null, " access-token "));
+        Assert.Equal("access-token", CloudflareAccessValidator.SelectToken("  ", "access-token"));
+        Assert.Null(CloudflareAccessValidator.SelectToken(null, null));
+    }
+
+    [Fact]
     public async Task CloudflareValidatorChecksTheTeamToken()
     {
         using var rsa = RSA.Create(2048);

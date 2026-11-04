@@ -43,7 +43,7 @@ Values wrapped as `<PLACEHOLDER>` in `src/CatStream.Api/appsettings.json` are ig
 | `CatStream__CameraIds` | same | ASP.NET alias. |
 | `CATSTREAM_STATUS_MAX_AGE_SECONDS` | `30` | Heartbeat older than this is `offline`. `0` trusts the `connected` flag. |
 | `CatStream__StatusMaxAgeSeconds` | same | ASP.NET alias. |
-| `CATSTREAM_CORS_ORIGINS` | empty (no browser origins) | Comma-separated absolute origins, for a future Expo web app. |
+| `CATSTREAM_CORS_ORIGINS` | empty (no browser origins) | Comma-separated absolute origins. Applied only to `/api/*`, including video, with credentials and an explicit header list. |
 | `CatStream__CorsOrigins` | same | ASP.NET alias. |
 | `CATSTREAM_ENTRA_ENABLED` | auto | `true` or `false`. When unset, Entra turns on only if a tenant id and a client id or audience are set. |
 | `CatStream__EntraEnabled` | same | ASP.NET alias. |
@@ -101,8 +101,12 @@ ingress:
 
 1. **Edge only (default).** Entra and the Cloudflare Access JWT check are off. Put Cloudflare Access in front of the tunnel. This process trusts that path and does not inspect tokens.
 2. **Microsoft Entra ID.** Set `AZURE_TENANT_ID` and `AZURE_CLIENT_ID` or `AZURE_AUDIENCE` (or set `CATSTREAM_ENTRA_ENABLED=true` with those values). The API validates the bearer JWT with Microsoft.Identity.Web. Other routes then require `Authorization: Bearer`.
-3. **Cloudflare Access JWT.** Set `CATSTREAM_CF_ACCESS_TEAM` and `CATSTREAM_CF_ACCESS_AUD`. The API validates `Cf-Access-Jwt-Assertion` against `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`.
+3. **Cloudflare Access JWT.** Set `CATSTREAM_CF_ACCESS_TEAM` and `CATSTREAM_CF_ACCESS_AUD`. Access adds `Cf-Access-Jwt-Assertion` when it proxies a request. Non-browser clients such as `cloudflared` send that same JWT in `cf-access-token`. If the assertion header is present it is the one that is checked, so a second header cannot replace it. `cf-access-token` is checked only when the assertion header is absent. Either token is validated against `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs` (signature, issuer, audience, and expiry).
 4. **Both.** When both are configured, a request must pass both checks.
+
+`401` and `403` responses use `{ "error": "unauthorized" }`. Empty `400` and `404` responses use `{ "error": "bad request" }` and `{ "error": "not found" }`.
+
+Browser calls to `/api/*` and `/api/video/*` are allowed only for origins listed in `CATSTREAM_CORS_ORIGINS`. The policy allows credentials and these request headers: `Authorization`, `cf-access-token`, `CF-Access-Client-Id`, `CF-Access-Client-Secret`, `Cf-Access-Jwt-Assertion`, `Range`, `If-Range`, `Accept`, and `Content-Type`. A wildcard origin or header list is not used with credentials. `/health` does not send CORS headers.
 
 ## HTTP API
 
@@ -110,7 +114,7 @@ JSON, camelCase.
 
 - `GET /health`
 - `GET /api/cameras`
-- `GET /api/events?limit=50&before=<ISO-8601>&cameraId=<id>` (`limit` defaults to 50, maximum 200)
+- `GET /api/events?limit=50&before=<ISO-8601>&cameraId=<id>` (`limit` defaults to 50, maximum 200). Events are sorted by `startedAt` descending. `before` is exclusive. `confidence` is a fraction from 0 to 1, or null.
 - `GET /api/stats/daily?date=YYYY-MM-DD&tz=<IANA>`
 - `GET /api/video/{cameraId}/{path}` proxies MediaMTX HLS playlists and segments
 
@@ -118,7 +122,7 @@ Camera `name` comes from `cameras.name`. `kind` is `food` or `water` when `camer
 
 `events.cat` and `events.activity` (`eating` or `drinking`) are returned as stored. `label` is the lowercase `<cat>_<activity>` form. Daily eating and drinking counts group those columns for events whose `started_at` falls on the requested calendar date in the given IANA timezone.
 
-`hlsUrl` is relative, for example `/api/video/cam1/index.m3u8`. Playlist references are rewritten so a browser or app that resolves a relative segment, or an absolute MediaMTX URL, still requests it through this proxy.
+`hlsUrl` is relative, for example `/api/video/cam1/index.m3u8`. Playlist segment and `URI` references are rewritten to paths under `/api/video/{cameraId}/`, including when MediaMTX wrote an absolute URL. Those entries do not point at MediaMTX.
 
 ## Schema
 

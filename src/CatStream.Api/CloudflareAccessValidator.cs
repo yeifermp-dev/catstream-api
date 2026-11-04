@@ -19,6 +19,26 @@ public sealed class CloudflareAccessValidator
         _logger = logger;
     }
 
+    /// <summary>
+    /// Access injects <c>Cf-Access-Jwt-Assertion</c> on requests it proxies.
+    /// Non-browser clients (cloudflared) send the same JWT in <c>cf-access-token</c>.
+    /// The assertion header wins when it is present so a second client header cannot replace it.
+    /// </summary>
+    public static string? SelectToken(string? assertionHeader, string? accessTokenHeader)
+    {
+        if (!string.IsNullOrWhiteSpace(assertionHeader))
+        {
+            return assertionHeader.Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(accessTokenHeader))
+        {
+            return accessTokenHeader.Trim();
+        }
+
+        return null;
+    }
+
     public async Task<bool> IsValidAsync(string? token, CancellationToken cancellationToken)
     {
         if (!_auth.CloudflareEnabled)

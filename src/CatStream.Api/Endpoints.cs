@@ -3,6 +3,24 @@ using Npgsql;
 
 namespace CatStream.Api;
 
+public static class CatStreamCors
+{
+    public const string PolicyName = "CatStream";
+
+    public static readonly string[] RequestHeaders =
+    [
+        "Authorization",
+        "cf-access-token",
+        "CF-Access-Client-Id",
+        "CF-Access-Client-Secret",
+        "Cf-Access-Jwt-Assertion",
+        "Range",
+        "If-Range",
+        "Accept",
+        "Content-Type",
+    ];
+}
+
 public static class Endpoints
 {
     public static WebApplication MapCatStream(this WebApplication app)
@@ -27,6 +45,10 @@ public static class Endpoints
         }).AllowAnonymous();
 
         var api = app.MapGroup("/api");
+        if (app.Services.GetRequiredService<CatStreamSettings>().CorsOrigins.Count > 0)
+        {
+            api.RequireCors(CatStreamCors.PolicyName);
+        }
 
         api.MapGet("/cameras", async (StreamCatalog catalog, CatStreamSettings settings, ILogger<StreamCatalog> logger, CancellationToken cancellationToken) =>
         {

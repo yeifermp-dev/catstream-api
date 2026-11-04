@@ -44,9 +44,18 @@ public class ProxyPathTests
         const string playlist = "#EXTM3U\n#EXTINF:1,\nseg.ts\n#EXTINF:1,\nhttp://localhost:8888/cam1/abs.ts\n#EXT-X-MAP:URI=\"http://localhost:8888/cam1/init.mp4\"\n";
         var rewritten = M3u8Rewrite.Rewrite(playlist, "cam1", "http://localhost:8888");
 
-        Assert.Contains("\nseg.ts\n", rewritten);
-        Assert.Contains("\nabs.ts\n", rewritten);
-        Assert.Contains("URI=\"init.mp4\"", rewritten);
+        Assert.Contains("\n/api/video/cam1/seg.ts\n", rewritten);
+        Assert.Contains("\n/api/video/cam1/abs.ts\n", rewritten);
+        Assert.Contains("URI=\"/api/video/cam1/init.mp4\"", rewritten);
         Assert.DoesNotContain("localhost:8888", rewritten);
+        foreach (var line in rewritten.Split('\n'))
+        {
+            if (line.Length == 0 || line.StartsWith('#'))
+            {
+                continue;
+            }
+
+            Assert.StartsWith("/api/video/cam1/", line);
+        }
     }
 }

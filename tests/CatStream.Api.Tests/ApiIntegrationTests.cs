@@ -74,7 +74,7 @@ public class ApiIntegrationTests : IClassFixture<PostgresFixture>
 
             INSERT INTO events (id, camera_id, cat, activity, confidence, started_at, ended_at) VALUES
                 ('00000000-0000-4000-8000-000000000001', 'cam1', 'CatA', 'eating', 0.91, timestamptz '2026-11-04 03:30:00+00', timestamptz '2026-11-04 03:40:00+00'),
-                ('00000000-0000-4000-8000-000000000002', 'cam1', 'CatA', 'drinking', 0.80, timestamptz '2026-11-04 18:00:00+00', NULL),
+                ('00000000-0000-4000-8000-000000000002', 'cam1', 'CatA', 'drinking', NULL, timestamptz '2026-11-04 18:00:00+00', NULL),
                 ('00000000-0000-4000-8000-000000000003', 'cam2', 'CatB', 'eating', 0.70, timestamptz '2026-11-04 18:05:00+00', NULL);
             """);
 
@@ -103,18 +103,23 @@ public class ApiIntegrationTests : IClassFixture<PostgresFixture>
         Assert.Equal("eating", events[0].GetProperty("activity").GetString());
         Assert.Equal("catb_eating", events[0].GetProperty("label").GetString());
         Assert.Equal(0.7, events[0].GetProperty("confidence").GetDouble(), 3);
+        Assert.InRange(events[0].GetProperty("confidence").GetDouble(), 0, 1);
+        Assert.True(events[0].GetProperty("startedAt").GetDateTimeOffset() > events[1].GetProperty("startedAt").GetDateTimeOffset());
         Assert.True(events[0].GetProperty("endedAt").ValueKind == JsonValueKind.Null);
         Assert.Equal("CatA", events[1].GetProperty("cat").GetString());
         Assert.Equal("drinking", events[1].GetProperty("activity").GetString());
         Assert.Equal("cata_drinking", events[1].GetProperty("label").GetString());
+        Assert.True(events[1].GetProperty("confidence").ValueKind == JsonValueKind.Null);
 
         var foodOnly = await ReadAsync(await client.GetAsync("/api/events?cameraId=cam2"));
         Assert.Equal(1, foodOnly.GetArrayLength());
         Assert.Equal("CatB", foodOnly[0].GetProperty("cat").GetString());
         Assert.Equal("eating", foodOnly[0].GetProperty("activity").GetString());
 
+        var before = DateTimeOffset.Parse("2026-11-04T18:05:00Z");
         var page = await ReadAsync(await client.GetAsync("/api/events?before=2026-11-04T18:05:00Z&limit=10"));
         Assert.Equal(2, page.GetArrayLength());
+        Assert.All(page.EnumerateArray(), item => Assert.True(item.GetProperty("startedAt").GetDateTimeOffset() < before));
         Assert.Contains(page.EnumerateArray(), item => item.GetProperty("cat").GetString() == "CatA" && item.GetProperty("activity").GetString() == "drinking");
 
         var previousDay = await ReadAsync(await client.GetAsync("/api/stats/daily?date=2026-11-03&tz=America/Los_Angeles"));
@@ -132,8 +137,13 @@ public class ApiIntegrationTests : IClassFixture<PostgresFixture>
         Assert.Equal("CatB", localDay.GetProperty("cats")[1].GetProperty("cat").GetString());
         Assert.Equal(1, localDay.GetProperty("cats")[1].GetProperty("eating").GetInt32());
 
+        var missing = await client.GetAsync("/api/missing");
+        Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+        Assert.Equal("not found", (await ReadAsync(missing)).GetProperty("error").GetString());
+
         var badDate = await client.GetAsync("/api/stats/daily?date=04-11-2026&tz=America/Los_Angeles");
         Assert.Equal(HttpStatusCode.BadRequest, badDate.StatusCode);
+        Assert.False(string.IsNullOrWhiteSpace((await ReadAsync(badDate)).GetProperty("error").GetString()));
         var badZone = await client.GetAsync("/api/stats/daily?date=2026-11-04&tz=Not/AZone");
         Assert.Equal(HttpStatusCode.BadRequest, badZone.StatusCode);
     }
@@ -187,9 +197,18 @@ public class ApiIntegrationTests : IClassFixture<PostgresFixture>
             Assert.Equal(HttpStatusCode.OK, playlist.StatusCode);
             Assert.Equal("application/vnd.apple.mpegurl", playlist.Content.Headers.ContentType?.MediaType);
             var text = await playlist.Content.ReadAsStringAsync();
-            Assert.Contains("seg.ts", text);
-            Assert.Contains("abs.ts", text);
+            Assert.Contains("/api/video/cam1/seg.ts", text);
+            Assert.Contains("/api/video/cam1/abs.ts", text);
             Assert.DoesNotContain(holder.BaseUrl!, text);
+            foreach (var line in text.Split('\n'))
+            {
+                if (line.Length == 0 || line.StartsWith('#'))
+                {
+                    continue;
+                }
+
+                Assert.StartsWith("/api/video/cam1/", line);
+            }
 
             var segment = await client.GetAsync("/api/video/cam1/seg.ts");
             Assert.Equal(HttpStatusCode.OK, segment.StatusCode);
@@ -201,6 +220,7 @@ public class ApiIntegrationTests : IClassFixture<PostgresFixture>
 
             var unknown = await client.GetAsync("/api/video/cam9/index.m3u8");
             Assert.Equal(HttpStatusCode.NotFound, unknown.StatusCode);
+            Assert.Equal("unknown camera", (await ReadAsync(unknown)).GetProperty("error").GetString());
 
             var traversal = await client.SendAsync(new HttpRequestMessage(HttpMethod.Get, "/api/video/cam1/%2e%2e%2fsecret.ts"));
             Assert.Equal(HttpStatusCode.BadRequest, traversal.StatusCode);
@@ -230,16 +250,39 @@ public class ApiIntegrationTests : IClassFixture<PostgresFixture>
 
         var cameras = await client.GetAsync("/api/cameras");
         Assert.Equal(HttpStatusCode.Unauthorized, cameras.StatusCode);
+        Assert.Equal("unauthorized", (await ReadAsync(cameras)).GetProperty("error").GetString());
 
         var video = await client.GetAsync("/api/video/cam1/index.m3u8");
         Assert.Equal(HttpStatusCode.Unauthorized, video.StatusCode);
+        Assert.Equal("unauthorized", (await ReadAsync(video)).GetProperty("error").GetString());
 
-        var preflight = new HttpRequestMessage(HttpMethod.Options, "/api/cameras");
+        var preflight = new HttpRequestMessage(HttpMethod.Options, "/api/video/cam1/index.m3u8");
         preflight.Headers.Add("Origin", "https://app.example.com");
         preflight.Headers.Add("Access-Control-Request-Method", "GET");
+        preflight.Headers.Add("Access-Control-Request-Headers", "authorization,cf-access-token,CF-Access-Client-Id,CF-Access-Client-Secret,range");
         var cors = await client.SendAsync(preflight);
         Assert.Equal(HttpStatusCode.NoContent, cors.StatusCode);
         Assert.Equal("https://app.example.com", cors.Headers.GetValues("Access-Control-Allow-Origin").Single());
+        Assert.Equal("true", cors.Headers.GetValues("Access-Control-Allow-Credentials").Single());
+        var allowHeaders = string.Join(',', cors.Headers.GetValues("Access-Control-Allow-Headers"));
+        Assert.Contains("authorization", allowHeaders, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("cf-access-token", allowHeaders, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("cf-access-client-id", allowHeaders, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("cf-access-client-secret", allowHeaders, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("range", allowHeaders, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("*", allowHeaders);
+
+        var otherOrigin = new HttpRequestMessage(HttpMethod.Options, "/api/cameras");
+        otherOrigin.Headers.Add("Origin", "https://other.example.com");
+        otherOrigin.Headers.Add("Access-Control-Request-Method", "GET");
+        var rejected = await client.SendAsync(otherOrigin);
+        Assert.False(rejected.Headers.Contains("Access-Control-Allow-Origin"));
+
+        var healthWithOrigin = new HttpRequestMessage(HttpMethod.Get, "/health");
+        healthWithOrigin.Headers.Add("Origin", "https://app.example.com");
+        var healthCors = await client.SendAsync(healthWithOrigin);
+        Assert.Equal(HttpStatusCode.OK, healthCors.StatusCode);
+        Assert.False(healthCors.Headers.Contains("Access-Control-Allow-Origin"));
     }
 
     [Fact]

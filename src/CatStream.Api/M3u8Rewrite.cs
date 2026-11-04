@@ -21,13 +21,13 @@ public static partial class M3u8Rewrite
             {
                 lines[i] = UriAttribute().Replace(line, match =>
                 {
-                    var rewritten = ToProxyRelative(match.Groups[1].Value, cameraId, mediaMtxBaseUrl);
+                    var rewritten = ToProxyPath(match.Groups[1].Value, cameraId, mediaMtxBaseUrl);
                     return "URI=\"" + rewritten + "\"";
                 });
                 continue;
             }
 
-            lines[i] = ToProxyRelative(line.Trim(), cameraId, mediaMtxBaseUrl);
+            lines[i] = ToProxyPath(line.Trim(), cameraId, mediaMtxBaseUrl);
         }
 
         var rewrittenPlaylist = string.Join('\n', lines);
@@ -39,7 +39,7 @@ public static partial class M3u8Rewrite
         return rewrittenPlaylist;
     }
 
-    public static string ToProxyRelative(string value, string cameraId, string mediaMtxBaseUrl)
+    public static string ToProxyPath(string value, string cameraId, string mediaMtxBaseUrl)
     {
         var trimmed = value.Trim();
         if (trimmed.Length == 0 || trimmed.StartsWith('#'))
@@ -47,6 +47,17 @@ public static partial class M3u8Rewrite
             return trimmed;
         }
 
+        var relative = RelativeMediaPath(trimmed, cameraId, mediaMtxBaseUrl);
+        if (relative.Contains("..", StringComparison.Ordinal) || relative.Contains('\\') || relative.Contains(':') || relative.StartsWith('/'))
+        {
+            relative = SafeFileName(relative);
+        }
+
+        return "/api/video/" + cameraId + "/" + relative.TrimStart('/');
+    }
+
+    private static string RelativeMediaPath(string trimmed, string cameraId, string mediaMtxBaseUrl)
+    {
         string pathAndQuery;
         if (trimmed.StartsWith('/'))
         {
@@ -54,12 +65,6 @@ public static partial class M3u8Rewrite
         }
         else if (Uri.TryCreate(trimmed, UriKind.Absolute, out var absolute) && absolute.IsAbsoluteUri && absolute.Scheme is "http" or "https")
         {
-            var baseUri = Uri.TryCreate(mediaMtxBaseUrl, UriKind.Absolute, out var root) ? root : null;
-            if (baseUri is not null && !absolute.Host.Equals(baseUri.Host, StringComparison.OrdinalIgnoreCase) && !PathBelongsToCamera(absolute.AbsolutePath, cameraId))
-            {
-                return SafeFileName(absolute.AbsolutePath) + absolute.Query;
-            }
-
             pathAndQuery = absolute.PathAndQuery;
         }
         else
@@ -76,6 +81,13 @@ public static partial class M3u8Rewrite
             path = path[..queryIndex];
         }
 
+        const string proxyPrefix = "/api/video/";
+        var cameraProxy = proxyPrefix + cameraId + "/";
+        if (path.StartsWith(cameraProxy, StringComparison.Ordinal))
+        {
+            return path[cameraProxy.Length..] + query;
+        }
+
         var prefix = "/" + cameraId + "/";
         if (path.StartsWith(prefix, StringComparison.Ordinal))
         {
@@ -83,11 +95,6 @@ public static partial class M3u8Rewrite
         }
 
         return SafeFileName(path) + query;
-    }
-
-    private static bool PathBelongsToCamera(string path, string cameraId)
-    {
-        return path.StartsWith("/" + cameraId + "/", StringComparison.Ordinal);
     }
 
     private static string SafeFileName(string path)
