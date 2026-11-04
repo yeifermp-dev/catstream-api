@@ -37,19 +37,18 @@ public static class Endpoints
 
             try
             {
-                var rows = await catalog.GetCameraStatusAsync(cancellationToken);
-                var byId = rows.ToDictionary(row => row.CameraId, StringComparer.Ordinal);
-                var cameras = settings.Cameras.Select(camera =>
+                var now = DateTimeOffset.UtcNow;
+                var rows = await catalog.GetCamerasAsync(settings.VideoCameraIds, cancellationToken);
+                var cameras = rows.Select(row =>
                 {
-                    byId.TryGetValue(camera.Id, out var row);
-                    DateTimeOffset? lastSeen = row?.LastSeenAt is { } seen ? ToOffset(seen) : null;
+                    DateTimeOffset? lastSeen = row.UpdatedAt is { } seen ? ToOffset(seen) : null;
                     return new CameraResponse(
-                        camera.Id,
-                        camera.Name,
-                        camera.Kind,
-                        NormalizeStatus(row?.Status),
+                        row.Id,
+                        row.Name,
+                        WorkerMapping.MapKind(row.Location),
+                        WorkerMapping.MapStatus(row.Connected, lastSeen, now, settings.StatusMaxAge),
                         lastSeen,
-                        "/api/video/" + camera.Id + "/index.m3u8");
+                        "/api/video/" + row.Id + "/index.m3u8");
                 });
                 return Results.Ok(cameras);
             }
@@ -103,48 +102,16 @@ public static class Endpoints
 
             try
             {
-                var events = new List<EventResponse>();
-                DateTime? cursorUtc = beforeUtc;
-                long? cursorId = null;
-                for (var pass = 0; events.Count < limit && pass < 20; pass++)
-                {
-                    var rows = await catalog.GetEventsAsync(cameraId, cursorUtc, cursorId, limit, cancellationToken);
-                    if (rows.Count == 0)
-                    {
-                        break;
-                    }
-
-                    foreach (var row in rows)
-                    {
-                        if (!LabelGrammar.TryParse(row.Label, out var meaning))
-                        {
-                            continue;
-                        }
-
-                        events.Add(new EventResponse(
-                            row.Id,
-                            row.CameraId,
-                            row.Label,
-                            meaning.Cat,
-                            meaning.Activity,
-                            row.Confidence,
-                            ToOffset(row.StartedAt),
-                            row.EndedAt is { } ended ? ToOffset(ended) : null));
-                        if (events.Count == limit)
-                        {
-                            break;
-                        }
-                    }
-
-                    var last = rows[^1];
-                    cursorUtc = ToOffset(last.StartedAt).UtcDateTime;
-                    cursorId = last.Id;
-                    if (rows.Count < limit)
-                    {
-                        break;
-                    }
-                }
-
+                var rows = await catalog.GetEventsAsync(cameraId, beforeUtc, limit, cancellationToken);
+                var events = rows.Select(row => new EventResponse(
+                    row.Id,
+                    row.CameraId,
+                    WorkerMapping.ToLabel(row.Cat, row.Activity),
+                    row.Cat,
+                    row.Activity,
+                    row.Confidence,
+                    ToOffset(row.StartedAt),
+                    row.EndedAt is { } ended ? ToOffset(ended) : null));
                 return Results.Ok(events);
             }
             catch (NpgsqlException ex)
@@ -184,37 +151,8 @@ public static class Endpoints
 
             try
             {
-                var rows = await catalog.GetLabelCountsAsync(startUtc, endUtc, cancellationToken);
-                var totals = new SortedDictionary<string, MutableCount>(StringComparer.Ordinal);
-                foreach (var row in rows)
-                {
-                    if (!LabelGrammar.TryParse(row.Label, out var meaning) || meaning.Cat is null)
-                    {
-                        continue;
-                    }
-
-                    if (meaning.Activity is not ("eating" or "drinking"))
-                    {
-                        continue;
-                    }
-
-                    if (!totals.TryGetValue(meaning.Cat, out var count))
-                    {
-                        count = new MutableCount();
-                        totals[meaning.Cat] = count;
-                    }
-
-                    if (meaning.Activity == "eating")
-                    {
-                        count.Eating += (int)row.Count;
-                    }
-                    else
-                    {
-                        count.Drinking += (int)row.Count;
-                    }
-                }
-
-                var cats = totals.Select(pair => new CatCountResponse(pair.Key, pair.Value.Eating, pair.Value.Drinking)).ToArray();
+                var rows = await catalog.GetDailyCountsAsync(startUtc, endUtc, cancellationToken);
+                var cats = rows.Select(row => new CatCountResponse(row.Cat, (int)row.Eating, (int)row.Drinking)).ToArray();
                 return Results.Ok(new DailyStatsResponse(date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), timeZoneId, cats));
             }
             catch (NpgsqlException ex)
@@ -261,17 +199,6 @@ public static class Endpoints
         return true;
     }
 
-    private static string NormalizeStatus(string? status)
-    {
-        return status?.Trim().ToLowerInvariant() switch
-        {
-            "online" => "online",
-            "offline" => "offline",
-            "unknown" => "unknown",
-            _ => "unknown",
-        };
-    }
-
     private static DateTimeOffset ToOffset(DateTime value)
     {
         var utc = value.Kind switch
@@ -281,12 +208,6 @@ public static class Endpoints
             _ => DateTime.SpecifyKind(value, DateTimeKind.Utc),
         };
         return new DateTimeOffset(utc);
-    }
-
-    private sealed class MutableCount
-    {
-        public int Eating { get; set; }
-        public int Drinking { get; set; }
     }
 }
 
@@ -333,13 +254,13 @@ public static class LocalDay
 public sealed record CameraResponse(
     string Id,
     string Name,
-    string Kind,
+    string? Kind,
     string Status,
     DateTimeOffset? LastSeenAt,
     string HlsUrl);
 
 public sealed record EventResponse(
-    long Id,
+    Guid Id,
     string CameraId,
     string Label,
     string? Cat,

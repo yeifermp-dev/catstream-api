@@ -2,8 +2,6 @@ using Npgsql;
 
 namespace CatStream.Api;
 
-public sealed record CameraConfig(string Id, string Name, string Kind);
-
 public sealed record AuthSettings(
     bool EntraEnabled,
     string? TenantId,
@@ -19,12 +17,13 @@ public sealed record AuthSettings(
 public sealed class CatStreamSettings
 {
     public const string DefaultMediaMtxBaseUrl = "http://localhost:8888";
-    public const string DefaultCameras = "cam1|Food bowl|food;cam2|Water bowl|water";
+    public const string DefaultCameraIds = "cam1,cam2";
+    public const int DefaultStatusMaxAgeSeconds = 30;
 
     public string? ConnectionString { get; init; }
     public string MediaMtxBaseUrl { get; init; } = DefaultMediaMtxBaseUrl;
-    public IReadOnlyList<CameraConfig> Cameras { get; init; } = [];
     public IReadOnlySet<string> VideoCameraIds { get; init; } = new HashSet<string>(StringComparer.Ordinal);
+    public TimeSpan? StatusMaxAge { get; init; } = TimeSpan.FromSeconds(DefaultStatusMaxAgeSeconds);
     public IReadOnlyList<string> CorsOrigins { get; init; } = [];
     public AuthSettings Auth { get; init; } = AuthSettings.Disabled;
 
@@ -40,8 +39,8 @@ public sealed class CatStreamSettings
             throw new InvalidOperationException("CATSTREAM_MEDIAMTX_BASE_URL must be an absolute http or https URL.");
         }
 
-        var cameras = ParseCameras(Pick(configuration, "CATSTREAM_CAMERAS", "CatStream:Cameras") ?? DefaultCameras);
-        var videoIds = ParseIdList(Pick(configuration, "CATSTREAM_CAMERA_IDS", "CatStream:CameraIds"), cameras);
+        var videoIds = ParseIdList(Pick(configuration, "CATSTREAM_CAMERA_IDS", "CatStream:CameraIds") ?? DefaultCameraIds);
+        var statusMaxAge = ParseStatusMaxAge(Pick(configuration, "CATSTREAM_STATUS_MAX_AGE_SECONDS", "CatStream:StatusMaxAgeSeconds"));
         var origins = ParseOrigins(Pick(configuration, "CATSTREAM_CORS_ORIGINS", "CatStream:CorsOrigins"));
         var auth = LoadAuth(configuration);
 
@@ -49,8 +48,8 @@ public sealed class CatStreamSettings
         {
             ConnectionString = connection,
             MediaMtxBaseUrl = mediaMtx.TrimEnd('/'),
-            Cameras = cameras,
             VideoCameraIds = videoIds,
+            StatusMaxAge = statusMaxAge,
             CorsOrigins = origins,
             Auth = auth,
         };
@@ -102,57 +101,10 @@ public sealed class CatStreamSettings
             cloudflare ? cloudflareAudience : null);
     }
 
-    public static IReadOnlyList<CameraConfig> ParseCameras(string text)
+    private static IReadOnlySet<string> ParseIdList(string text)
     {
-        var cameras = new List<CameraConfig>();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var item in text.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-        {
-            var parts = item.Split('|');
-            if (parts.Length != 3)
-            {
-                throw new InvalidOperationException("CATSTREAM_CAMERAS entries must be id|name|kind.");
-            }
-
-            var id = parts[0].Trim();
-            var name = parts[1].Trim();
-            var kind = parts[2].Trim();
-            if (!ProxyPath.IsCameraId(id))
-            {
-                throw new InvalidOperationException("Camera id must use letters, digits, '_' or '-'.");
-            }
-
-            if (name.Length is 0 or > 80)
-            {
-                throw new InvalidOperationException("Camera name is missing or too long.");
-            }
-
-            if (kind is not ("food" or "water"))
-            {
-                throw new InvalidOperationException("Camera kind must be food or water.");
-            }
-
-            if (!seen.Add(id))
-            {
-                throw new InvalidOperationException("Camera ids must be unique.");
-            }
-
-            cameras.Add(new CameraConfig(id, name, kind));
-        }
-
-        if (cameras.Count == 0)
-        {
-            throw new InvalidOperationException("At least one camera is required.");
-        }
-
-        return cameras;
-    }
-
-    private static IReadOnlySet<string> ParseIdList(string? text, IReadOnlyList<CameraConfig> cameras)
-    {
-        var source = text ?? string.Join(',', cameras.Select(camera => camera.Id));
         var set = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var id in source.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        foreach (var id in text.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
             if (!ProxyPath.IsCameraId(id))
             {
@@ -168,6 +120,17 @@ public sealed class CatStreamSettings
         }
 
         return set;
+    }
+
+    private static TimeSpan? ParseStatusMaxAge(string? text)
+    {
+        var raw = text ?? DefaultStatusMaxAgeSeconds.ToString();
+        if (!int.TryParse(raw, out var seconds) || seconds < 0)
+        {
+            throw new InvalidOperationException("CATSTREAM_STATUS_MAX_AGE_SECONDS must be a non-negative number of seconds.");
+        }
+
+        return seconds == 0 ? null : TimeSpan.FromSeconds(seconds);
     }
 
     private static IReadOnlyList<string> ParseOrigins(string? text)

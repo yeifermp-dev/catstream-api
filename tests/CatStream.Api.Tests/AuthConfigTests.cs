@@ -23,7 +23,8 @@ public class AuthConfigTests
 
         Assert.False(settings.Auth.EntraEnabled);
         Assert.False(settings.Auth.CloudflareEnabled);
-        Assert.Equal(["cam1", "cam2"], settings.Cameras.Select(camera => camera.Id));
+        Assert.Equal(["cam1", "cam2"], settings.VideoCameraIds.OrderBy(id => id, StringComparer.Ordinal));
+        Assert.Equal(TimeSpan.FromSeconds(30), settings.StatusMaxAge);
         Assert.Equal("http://localhost:8888", settings.MediaMtxBaseUrl);
         Assert.Empty(settings.CorsOrigins);
     }

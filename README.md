@@ -39,10 +39,10 @@ Values wrapped as `<PLACEHOLDER>` in `src/CatStream.Api/appsettings.json` are ig
 | `ConnectionStrings__Database` | unset | ASP.NET alias used when the two variables above are unset. |
 | `CATSTREAM_MEDIAMTX_BASE_URL` | `http://localhost:8888` | MediaMTX HLS origin. Never publish this port. |
 | `CatStream__MediaMtxBaseUrl` | same | ASP.NET alias, lower priority than `CATSTREAM_MEDIAMTX_BASE_URL`. |
-| `CATSTREAM_CAMERAS` | `cam1\|Food bowl\|food;cam2\|Water bowl\|water` | `id\|name\|kind` entries separated by `;`. `kind` is `food` or `water`. |
-| `CatStream__Cameras` | same | ASP.NET alias. |
-| `CATSTREAM_CAMERA_IDS` | ids from `CATSTREAM_CAMERAS` | Comma-separated video proxy allow-list. |
+| `CATSTREAM_CAMERA_IDS` | `cam1,cam2` | Comma-separated allow-list for `/api/cameras` and the video proxy. |
 | `CatStream__CameraIds` | same | ASP.NET alias. |
+| `CATSTREAM_STATUS_MAX_AGE_SECONDS` | `30` | Heartbeat older than this is `offline`. `0` trusts the `connected` flag. |
+| `CatStream__StatusMaxAgeSeconds` | same | ASP.NET alias. |
 | `CATSTREAM_CORS_ORIGINS` | empty (no browser origins) | Comma-separated absolute origins, for a future Expo web app. |
 | `CatStream__CorsOrigins` | same | ASP.NET alias. |
 | `CATSTREAM_ENTRA_ENABLED` | auto | `true` or `false`. When unset, Entra turns on only if a tenant id and a client id or audience are set. |
@@ -114,7 +114,9 @@ JSON, camelCase.
 - `GET /api/stats/daily?date=YYYY-MM-DD&tz=<IANA>`
 - `GET /api/video/{cameraId}/{path}` proxies MediaMTX HLS playlists and segments
 
-Camera display names and `food` / `water` kinds come from `CATSTREAM_CAMERAS`. Online state and `lastSeenAt` come from `camera_status`. Cat names and activities are parsed from worker labels (`<cat>_eating`, `<cat>_drinking`, `cat_present`, `human`, `empty`). They are not hard-coded. Daily eating and drinking counts are the number of matching events whose `started_at` falls on that calendar date in the requested timezone.
+Camera `name` comes from `cameras.name`. `kind` is `food` or `water` when `cameras.location` contains that word (the earlier word wins if both appear). A location with neither word returns `kind: null`. `status` is `online` when `camera_status.connected` is true and `updated_at` is within `CATSTREAM_STATUS_MAX_AGE_SECONDS` (default 30). A false `connected` flag or an older heartbeat is `offline`. No status row is `unknown`. `lastSeenAt` is `camera_status.updated_at`. `CATSTREAM_CAMERA_IDS` limits which cameras are listed and which HLS paths are proxied.
+
+`events.cat` and `events.activity` (`eating` or `drinking`) are returned as stored. `label` is the lowercase `<cat>_<activity>` form. Daily eating and drinking counts group those columns for events whose `started_at` falls on the requested calendar date in the given IANA timezone.
 
 `hlsUrl` is relative, for example `/api/video/cam1/index.m3u8`. Playlist references are rewritten so a browser or app that resolves a relative segment, or an absolute MediaMTX URL, still requests it through this proxy.
 
@@ -122,14 +124,13 @@ Camera display names and `food` / `water` kinds come from `CATSTREAM_CAMERAS`. O
 
 This service does not create or alter tables. Integration tests create a disposable copy from `tests/CatStream.Api.Tests/Fixtures/001_init.sql`.
 
-That file is the read model taken from the vision worker migration `migrations/001_init.sql` (`catstream_vision/db.py` writes it; labels are defined in `catstream_vision/labels.py` and `training/labels.py`). This environment could not read the worker repository, so the fixture is the assumed shape rather than a verified byte copy:
+That file is the vision worker migration `migrations/001_init.sql`, applied at worker startup and by `python -m catstream_vision migrate`. The `events_cat_check` list in this copy uses the placeholders `CatA` and `CatB` in place of the worker's real cat names.
 
-- `camera_status (camera_id, status, last_seen_at, updated_at)`
-- `events (id, camera_id, label, confidence, started_at, ended_at, created_at)`
+- `cameras (id, name, location, created_at, updated_at)`
+- `events (id uuid, camera_id, cat, activity, started_at, ended_at, duration_seconds, confidence, created_at)`
+- `camera_status (camera_id, connected, fps, mode, model_loaded, updated_at)`
 
-`status` is expected to be `online`, `offline`, or `unknown`. Any other value is returned as `unknown`. `name` and `kind` are not read from the database. If the worker schema differs, change these queries to match it; do not migrate the worker from this repo.
-
-Labels this parser does not recognize are omitted from `/api/events` and from daily counts. `confidence` and `endedAt` are JSON null when the worker stored null. `cat_present`, `human`, and `empty` have a null `cat`.
+The worker stores eating and drinking sessions only. `confidence` and `endedAt` are JSON null when the worker stored null. This service does not migrate the worker database.
 
 ## Tests
 

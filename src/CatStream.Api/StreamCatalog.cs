@@ -38,14 +38,18 @@ public sealed class StreamCatalog
         }
     }
 
-    public async Task<IReadOnlyList<CameraStatusRow>> GetCameraStatusAsync(CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<CameraRow>> GetCamerasAsync(IReadOnlyCollection<string> cameraIds, CancellationToken cancellationToken)
     {
         await using var connection = await OpenAsync(cancellationToken);
-        var rows = await connection.QueryAsync<CameraStatusRow>(new CommandDefinition(
+        var rows = await connection.QueryAsync<CameraRow>(new CommandDefinition(
             """
-            SELECT camera_id, status, last_seen_at
-            FROM camera_status
+            SELECT c.id, c.name, c.location, s.connected, s.updated_at
+            FROM cameras c
+            LEFT JOIN camera_status s ON s.camera_id = c.id
+            WHERE c.id = ANY(@Ids)
+            ORDER BY c.id
             """,
+            new { Ids = cameraIds.ToArray() },
             cancellationToken: cancellationToken));
         return rows.AsList();
     }
@@ -53,41 +57,39 @@ public sealed class StreamCatalog
     public async Task<IReadOnlyList<EventRow>> GetEventsAsync(
         string? cameraId,
         DateTime? beforeUtc,
-        long? beforeId,
         int limit,
         CancellationToken cancellationToken)
     {
         await using var connection = await OpenAsync(cancellationToken);
         var rows = await connection.QueryAsync<EventRow>(new CommandDefinition(
             """
-            SELECT id, camera_id, label, confidence, started_at, ended_at
+            SELECT id, camera_id, cat, activity, confidence, started_at, ended_at
             FROM events
             WHERE (@CameraId::text IS NULL OR camera_id = @CameraId)
-              AND (
-                    @Before::timestamptz IS NULL
-                    OR started_at < @Before
-                    OR (@BeforeId::bigint IS NOT NULL AND started_at = @Before AND id < @BeforeId)
-                  )
+              AND (@Before::timestamptz IS NULL OR started_at < @Before)
             ORDER BY started_at DESC, id DESC
             LIMIT @Limit
             """,
-            new { CameraId = cameraId, Before = beforeUtc, BeforeId = beforeId, Limit = limit },
+            new { CameraId = cameraId, Before = beforeUtc, Limit = limit },
             cancellationToken: cancellationToken));
         return rows.AsList();
     }
 
-    public async Task<IReadOnlyList<LabelCountRow>> GetLabelCountsAsync(
+    public async Task<IReadOnlyList<CatCountRow>> GetDailyCountsAsync(
         DateTime startUtc,
         DateTime endUtc,
         CancellationToken cancellationToken)
     {
         await using var connection = await OpenAsync(cancellationToken);
-        var rows = await connection.QueryAsync<LabelCountRow>(new CommandDefinition(
+        var rows = await connection.QueryAsync<CatCountRow>(new CommandDefinition(
             """
-            SELECT label, COUNT(*) AS count
+            SELECT cat,
+                   COUNT(*) FILTER (WHERE activity = 'eating') AS eating,
+                   COUNT(*) FILTER (WHERE activity = 'drinking') AS drinking
             FROM events
             WHERE started_at >= @Start AND started_at < @End
-            GROUP BY label
+            GROUP BY cat
+            ORDER BY cat
             """,
             new { Start = startUtc, End = endUtc },
             cancellationToken: cancellationToken));
@@ -105,25 +107,29 @@ public sealed class StreamCatalog
     }
 }
 
-public sealed class CameraStatusRow
+public sealed class CameraRow
 {
-    public string CameraId { get; set; } = "";
-    public string Status { get; set; } = "";
-    public DateTime? LastSeenAt { get; set; }
+    public string Id { get; set; } = "";
+    public string Name { get; set; } = "";
+    public string Location { get; set; } = "";
+    public bool? Connected { get; set; }
+    public DateTime? UpdatedAt { get; set; }
 }
 
 public sealed class EventRow
 {
-    public long Id { get; set; }
+    public Guid Id { get; set; }
     public string CameraId { get; set; } = "";
-    public string Label { get; set; } = "";
+    public string Cat { get; set; } = "";
+    public string Activity { get; set; } = "";
     public double? Confidence { get; set; }
     public DateTime StartedAt { get; set; }
     public DateTime? EndedAt { get; set; }
 }
 
-public sealed class LabelCountRow
+public sealed class CatCountRow
 {
-    public string Label { get; set; } = "";
-    public long Count { get; set; }
+    public string Cat { get; set; } = "";
+    public long Eating { get; set; }
+    public long Drinking { get; set; }
 }

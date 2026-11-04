@@ -26,7 +26,12 @@ public sealed class PostgresFixture : IAsyncLifetime
         ConnectionString = ConnectionStrings.Normalize(raw);
         await using var connection = new NpgsqlConnection(ConnectionString);
         await connection.OpenAsync();
-        await connection.ExecuteAsync("DROP TABLE IF EXISTS events; DROP TABLE IF EXISTS camera_status;");
+        await connection.ExecuteAsync(
+            """
+            DROP TABLE IF EXISTS events;
+            DROP TABLE IF EXISTS camera_status;
+            DROP TABLE IF EXISTS cameras;
+            """);
         var sqlPath = Path.Combine(AppContext.BaseDirectory, "Fixtures", "001_init.sql");
         var sql = await File.ReadAllTextAsync(sqlPath);
         await connection.ExecuteAsync(sql);
@@ -38,7 +43,7 @@ public sealed class PostgresFixture : IAsyncLifetime
     {
         await using var connection = new NpgsqlConnection(ConnectionString);
         await connection.OpenAsync();
-        await connection.ExecuteAsync("TRUNCATE events, camera_status RESTART IDENTITY;");
+        await connection.ExecuteAsync("TRUNCATE events, camera_status, cameras;");
     }
 }
 
@@ -59,18 +64,18 @@ public class ApiIntegrationTests : IClassFixture<PostgresFixture>
         await connection.OpenAsync();
         await connection.ExecuteAsync(
             """
-            INSERT INTO camera_status (camera_id, status, last_seen_at) VALUES
-                ('cam1', 'online', timestamptz '2026-11-04 12:00:00+00'),
-                ('cam2', 'offline', timestamptz '2026-11-03 08:00:00+00');
+            INSERT INTO cameras (id, name, location) VALUES
+                ('cam1', 'Food bowl', 'food bowl'),
+                ('cam2', 'Water bowl', 'water bowl');
 
-            INSERT INTO events (camera_id, label, confidence, started_at, ended_at) VALUES
-                ('cam1', 'cat-a_eating', 0.91, timestamptz '2026-11-04 03:30:00+00', timestamptz '2026-11-04 03:40:00+00'),
-                ('cam1', 'cat-a_drinking', 0.80, timestamptz '2026-11-04 18:00:00+00', NULL),
-                ('cam2', 'cat-b_eating', 0.70, timestamptz '2026-11-04 18:05:00+00', NULL),
-                ('cam1', 'cat_present', 0.50, timestamptz '2026-11-04 18:06:00+00', NULL),
-                ('cam1', 'human', NULL, timestamptz '2026-11-04 18:07:00+00', NULL),
-                ('cam1', 'empty', 0.99, timestamptz '2026-11-04 18:08:00+00', NULL),
-                ('cam1', 'not-a-label', 0.10, timestamptz '2026-11-04 18:09:00+00', NULL);
+            INSERT INTO camera_status (camera_id, connected, fps, mode, model_loaded, updated_at) VALUES
+                ('cam1', true, 15, 'run', true, timestamptz '2026-11-04 12:00:00+00'),
+                ('cam2', false, 0, 'run', true, timestamptz '2026-11-03 08:00:00+00');
+
+            INSERT INTO events (id, camera_id, cat, activity, confidence, started_at, ended_at) VALUES
+                ('00000000-0000-4000-8000-000000000001', 'cam1', 'CatA', 'eating', 0.91, timestamptz '2026-11-04 03:30:00+00', timestamptz '2026-11-04 03:40:00+00'),
+                ('00000000-0000-4000-8000-000000000002', 'cam1', 'CatA', 'drinking', 0.80, timestamptz '2026-11-04 18:00:00+00', NULL),
+                ('00000000-0000-4000-8000-000000000003', 'cam2', 'CatB', 'eating', 0.70, timestamptz '2026-11-04 18:05:00+00', NULL);
             """);
 
         await using var factory = CreateFactory(_postgres.ConnectionString);
@@ -92,38 +97,39 @@ public class ApiIntegrationTests : IClassFixture<PostgresFixture>
         Assert.Equal("offline", cameras[1].GetProperty("status").GetString());
         Assert.Equal("water", cameras[1].GetProperty("kind").GetString());
 
-        var events = await ReadAsync(await client.GetAsync("/api/events?limit=3"));
-        Assert.Equal(3, events.GetArrayLength());
-        Assert.Equal("empty", events[0].GetProperty("activity").GetString());
-        Assert.Equal("human", events[1].GetProperty("activity").GetString());
-        Assert.Equal("present", events[2].GetProperty("activity").GetString());
-        Assert.True(events[2].GetProperty("cat").ValueKind == JsonValueKind.Null);
-        Assert.Equal(0.5, events[2].GetProperty("confidence").GetDouble(), 3);
-        Assert.True(events[1].GetProperty("confidence").ValueKind == JsonValueKind.Null);
-        Assert.True(events[1].GetProperty("endedAt").ValueKind == JsonValueKind.Null);
+        var events = await ReadAsync(await client.GetAsync("/api/events?limit=2"));
+        Assert.Equal(2, events.GetArrayLength());
+        Assert.Equal("CatB", events[0].GetProperty("cat").GetString());
+        Assert.Equal("eating", events[0].GetProperty("activity").GetString());
+        Assert.Equal("catb_eating", events[0].GetProperty("label").GetString());
+        Assert.Equal(0.7, events[0].GetProperty("confidence").GetDouble(), 3);
+        Assert.True(events[0].GetProperty("endedAt").ValueKind == JsonValueKind.Null);
+        Assert.Equal("CatA", events[1].GetProperty("cat").GetString());
+        Assert.Equal("drinking", events[1].GetProperty("activity").GetString());
+        Assert.Equal("cata_drinking", events[1].GetProperty("label").GetString());
 
         var foodOnly = await ReadAsync(await client.GetAsync("/api/events?cameraId=cam2"));
         Assert.Equal(1, foodOnly.GetArrayLength());
-        Assert.Equal("cat-b", foodOnly[0].GetProperty("cat").GetString());
+        Assert.Equal("CatB", foodOnly[0].GetProperty("cat").GetString());
         Assert.Equal("eating", foodOnly[0].GetProperty("activity").GetString());
 
-        var page = await ReadAsync(await client.GetAsync("/api/events?before=2026-11-04T18:06:00Z&limit=10"));
-        Assert.DoesNotContain(page.EnumerateArray(), item => item.GetProperty("activity").GetString() is "present" or "human" or "empty");
-        Assert.Contains(page.EnumerateArray(), item => item.GetProperty("cat").GetString() == "cat-a" && item.GetProperty("activity").GetString() == "drinking");
+        var page = await ReadAsync(await client.GetAsync("/api/events?before=2026-11-04T18:05:00Z&limit=10"));
+        Assert.Equal(2, page.GetArrayLength());
+        Assert.Contains(page.EnumerateArray(), item => item.GetProperty("cat").GetString() == "CatA" && item.GetProperty("activity").GetString() == "drinking");
 
         var previousDay = await ReadAsync(await client.GetAsync("/api/stats/daily?date=2026-11-03&tz=America/Los_Angeles"));
         Assert.Equal("2026-11-03", previousDay.GetProperty("date").GetString());
         Assert.Equal("America/Los_Angeles", previousDay.GetProperty("timezone").GetString());
-        Assert.Equal("cat-a", previousDay.GetProperty("cats")[0].GetProperty("cat").GetString());
+        Assert.Equal("CatA", previousDay.GetProperty("cats")[0].GetProperty("cat").GetString());
         Assert.Equal(1, previousDay.GetProperty("cats")[0].GetProperty("eating").GetInt32());
         Assert.Equal(0, previousDay.GetProperty("cats")[0].GetProperty("drinking").GetInt32());
 
         var localDay = await ReadAsync(await client.GetAsync("/api/stats/daily?date=2026-11-04&tz=America/Los_Angeles"));
         Assert.Equal(2, localDay.GetProperty("cats").GetArrayLength());
-        Assert.Equal("cat-a", localDay.GetProperty("cats")[0].GetProperty("cat").GetString());
+        Assert.Equal("CatA", localDay.GetProperty("cats")[0].GetProperty("cat").GetString());
         Assert.Equal(0, localDay.GetProperty("cats")[0].GetProperty("eating").GetInt32());
         Assert.Equal(1, localDay.GetProperty("cats")[0].GetProperty("drinking").GetInt32());
-        Assert.Equal("cat-b", localDay.GetProperty("cats")[1].GetProperty("cat").GetString());
+        Assert.Equal("CatB", localDay.GetProperty("cats")[1].GetProperty("cat").GetString());
         Assert.Equal(1, localDay.GetProperty("cats")[1].GetProperty("eating").GetInt32());
 
         var badDate = await client.GetAsync("/api/stats/daily?date=04-11-2026&tz=America/Los_Angeles");
@@ -255,8 +261,8 @@ public class ApiIntegrationTests : IClassFixture<PostgresFixture>
         var settings = new Dictionary<string, string?>
         {
             ["DATABASE_URL"] = connectionString,
-            ["CATSTREAM_CAMERAS"] = "cam1|Food bowl|food;cam2|Water bowl|water",
             ["CATSTREAM_CAMERA_IDS"] = "cam1,cam2",
+            ["CATSTREAM_STATUS_MAX_AGE_SECONDS"] = "0",
             ["CATSTREAM_ENTRA_ENABLED"] = "false",
         };
         foreach (var (key, value) in extra)
