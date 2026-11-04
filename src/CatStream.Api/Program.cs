@@ -10,7 +10,7 @@ using Npgsql;
 
 BindAddress.ApplyProcessDefault();
 
-var builder = WebApplication.CreateBuilder(args);
+var builder = WebApplication.CreateBuilder(args.Where(arg => !string.Equals(arg, "migrate", StringComparison.OrdinalIgnoreCase)).ToArray());
 builder.Logging.ClearProviders();
 builder.Logging.AddJsonConsole(options =>
 {
@@ -21,6 +21,24 @@ builder.Logging.AddJsonConsole(options =>
 });
 
 var settings = CatStreamSettings.Load(builder.Configuration);
+if (PushSchema.IsMigrateCommand(args) || settings.MigrateOnStartup)
+{
+    if (settings.ConnectionString is null)
+    {
+        throw new InvalidOperationException("DATABASE_URL is required to migrate.");
+    }
+
+    await using (var migrateSource = NpgsqlDataSource.Create(settings.ConnectionString))
+    {
+        await PushSchema.ApplyAsync(migrateSource);
+    }
+
+    if (PushSchema.IsMigrateCommand(args))
+    {
+        return;
+    }
+}
+
 builder.Services.AddSingleton(settings);
 builder.Services.ConfigureHttpJsonOptions(options =>
 {
@@ -42,6 +60,24 @@ builder.Services.AddHttpClient<VideoProxy>(client =>
     AutomaticDecompression = DecompressionMethods.None,
 });
 builder.Services.AddHttpClient("cloudflare-access", client => client.Timeout = TimeSpan.FromSeconds(5));
+if (settings.Push.Enabled)
+{
+    builder.Services.AddHttpClient<ExpoPushClient>(client =>
+    {
+        client.BaseAddress = new Uri(ExpoPushClient.BaseUrl);
+        client.Timeout = TimeSpan.FromSeconds(20);
+    }).ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+    {
+        AllowAutoRedirect = false,
+        AutomaticDecompression = DecompressionMethods.All,
+    });
+    builder.Services.AddSingleton(sp => new PushNotifier(
+        sp.GetService<NpgsqlDataSource>(),
+        sp.GetRequiredService<ExpoPushClient>(),
+        sp.GetRequiredService<CatStreamSettings>(),
+        sp.GetRequiredService<ILogger<PushNotifier>>()));
+    builder.Services.AddHostedService<PushWorker>();
+}
 builder.Services.AddSingleton(sp => new CloudflareAccessValidator(
     sp.GetRequiredService<IHttpClientFactory>().CreateClient("cloudflare-access"),
     sp.GetRequiredService<CatStreamSettings>().Auth,
@@ -104,9 +140,10 @@ builder.WebHost.ConfigureKestrel(options => options.AddServerHeader = false);
 
 var app = builder.Build();
 app.Logger.LogInformation(
-    "auth entra {EntraEnabled} cloudflare {CloudflareEnabled}",
+    "auth entra {EntraEnabled} cloudflare {CloudflareEnabled} push {PushEnabled}",
     settings.Auth.EntraEnabled,
-    settings.Auth.CloudflareEnabled);
+    settings.Auth.CloudflareEnabled,
+    settings.Push.Enabled);
 
 app.Use(async (context, next) =>
 {

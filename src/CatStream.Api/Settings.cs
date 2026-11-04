@@ -2,6 +2,29 @@ using Npgsql;
 
 namespace CatStream.Api;
 
+public sealed record PushSettings(
+    bool Enabled,
+    IReadOnlySet<string> Activities,
+    IReadOnlySet<string> CameraIds,
+    TimeSpan MinInterval,
+    TimeSpan PollInterval,
+    TimeSpan ReceiptDelay,
+    string? ExpoAccessToken)
+{
+    public const int DefaultMinIntervalSeconds = 900;
+    public const int DefaultPollSeconds = 15;
+    public const int DefaultReceiptDelaySeconds = 900;
+
+    public static PushSettings Default { get; } = new(
+        false,
+        new HashSet<string>(StringComparer.Ordinal) { "eating" },
+        new HashSet<string>(StringComparer.Ordinal),
+        TimeSpan.FromSeconds(DefaultMinIntervalSeconds),
+        TimeSpan.FromSeconds(DefaultPollSeconds),
+        TimeSpan.FromSeconds(DefaultReceiptDelaySeconds),
+        null);
+}
+
 public sealed record AuthSettings(
     bool EntraEnabled,
     string? TenantId,
@@ -27,6 +50,8 @@ public sealed class CatStreamSettings
     public IReadOnlyList<string> CorsOrigins { get; init; } = [];
     public string? WebRoot { get; init; }
     public bool WebRootMissing { get; init; }
+    public bool MigrateOnStartup { get; init; }
+    public PushSettings Push { get; init; } = PushSettings.Default;
     public AuthSettings Auth { get; init; } = AuthSettings.Disabled;
 
     public static CatStreamSettings Load(IConfiguration configuration)
@@ -47,6 +72,8 @@ public sealed class CatStreamSettings
         var auth = LoadAuth(configuration);
         var webRootConfigured = Pick(configuration, "CATSTREAM_WEB_ROOT", "CatStream:WebRoot");
         var webRootFound = TryUseWebRoot(webRootConfigured, out var webRoot);
+        var migrate = ParseBool(Pick(configuration, "CATSTREAM_MIGRATE", "CatStream:Migrate"), false, "CATSTREAM_MIGRATE");
+        var push = LoadPush(configuration);
 
         return new CatStreamSettings
         {
@@ -57,8 +84,121 @@ public sealed class CatStreamSettings
             CorsOrigins = origins,
             WebRoot = webRootFound ? webRoot : null,
             WebRootMissing = webRootConfigured is not null && !webRootFound,
+            MigrateOnStartup = migrate,
+            Push = push,
             Auth = auth,
         };
+    }
+
+    private static PushSettings LoadPush(IConfiguration configuration)
+    {
+        var enabled = ParseBool(Pick(configuration, "CATSTREAM_PUSH_ENABLED", "CatStream:PushEnabled"), false, "CATSTREAM_PUSH_ENABLED");
+        var activities = ParseActivities(Pick(configuration, "CATSTREAM_PUSH_ACTIVITIES", "CatStream:PushActivities"));
+        var cameras = ParsePushCameras(Pick(configuration, "CATSTREAM_PUSH_CAMERAS", "CatStream:PushCameras"));
+        var minInterval = ParseSeconds(
+            Pick(configuration, "CATSTREAM_PUSH_MIN_INTERVAL_SECONDS", "CatStream:PushMinIntervalSeconds"),
+            PushSettings.DefaultMinIntervalSeconds,
+            "CATSTREAM_PUSH_MIN_INTERVAL_SECONDS",
+            allowZero: true);
+        var poll = ParseSeconds(
+            Pick(configuration, "CATSTREAM_PUSH_POLL_SECONDS", "CatStream:PushPollSeconds"),
+            PushSettings.DefaultPollSeconds,
+            "CATSTREAM_PUSH_POLL_SECONDS",
+            allowZero: false);
+        var receiptDelay = ParseSeconds(
+            Pick(configuration, "CATSTREAM_PUSH_RECEIPT_DELAY_SECONDS", "CatStream:PushReceiptDelaySeconds"),
+            PushSettings.DefaultReceiptDelaySeconds,
+            "CATSTREAM_PUSH_RECEIPT_DELAY_SECONDS",
+            allowZero: true);
+        var expoAccessToken = Pick(configuration, "CATSTREAM_EXPO_ACCESS_TOKEN", "CatStream:ExpoAccessToken");
+        return new PushSettings(
+            enabled,
+            activities,
+            cameras,
+            TimeSpan.FromSeconds(minInterval),
+            TimeSpan.FromSeconds(poll),
+            TimeSpan.FromSeconds(receiptDelay),
+            expoAccessToken);
+    }
+
+    private static bool ParseBool(string? text, bool fallback, string name)
+    {
+        if (text is null)
+        {
+            return fallback;
+        }
+
+        if (!bool.TryParse(text, out var value))
+        {
+            throw new InvalidOperationException(name + " must be true or false.");
+        }
+
+        return value;
+    }
+
+    private static int ParseSeconds(string? text, int fallback, string name, bool allowZero)
+    {
+        var raw = text ?? fallback.ToString();
+        if (!int.TryParse(raw, out var seconds) || seconds < 0 || (!allowZero && seconds == 0))
+        {
+            throw new InvalidOperationException(allowZero
+                ? name + " must be a non-negative number of seconds."
+                : name + " must be a positive number of seconds.");
+        }
+
+        return seconds;
+    }
+
+    private static IReadOnlySet<string> ParseActivities(string? text)
+    {
+        if (text is null)
+        {
+            return new HashSet<string>(StringComparer.Ordinal) { "eating" };
+        }
+
+        var set = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var activity in text.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (activity is not ("eating" or "drinking"))
+            {
+                throw new InvalidOperationException("CATSTREAM_PUSH_ACTIVITIES must list eating, drinking, or both.");
+            }
+
+            set.Add(activity);
+        }
+
+        if (set.Count == 0)
+        {
+            throw new InvalidOperationException("CATSTREAM_PUSH_ACTIVITIES is empty.");
+        }
+
+        return set;
+    }
+
+    private static IReadOnlySet<string> ParsePushCameras(string? text)
+    {
+        if (text is null)
+        {
+            return new HashSet<string>(StringComparer.Ordinal);
+        }
+
+        var set = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var id in text.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (!ProxyPath.IsCameraId(id))
+            {
+                throw new InvalidOperationException("CATSTREAM_PUSH_CAMERAS contains an invalid id.");
+            }
+
+            set.Add(id);
+        }
+
+        if (set.Count == 0)
+        {
+            throw new InvalidOperationException("CATSTREAM_PUSH_CAMERAS is empty.");
+        }
+
+        return set;
     }
 
     private static bool TryUseWebRoot(string? configured, out string resolved)
