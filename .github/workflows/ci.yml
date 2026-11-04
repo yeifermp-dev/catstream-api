@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -31,3 +32,141 @@ jobs:
       - name: Stop test database
         if: always()
         run: docker rm -f catstream-pg-test >/dev/null 2>&1 || true
+
+  deploy:
+    needs: test
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, linux]
+    timeout-minutes: 20
+    concurrency:
+      group: catstream-api-deploy
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check server setup
+        run: |
+          set -euo pipefail
+          if [[ ! -d /opt/catstream-api || ! -d /etc/catstream-api ]]; then
+            echo "Server setup is missing. On the host, from a checkout of this repo, run: sudo bash deploy/setup-server.sh \"\$USER\"" >&2
+            exit 1
+          fi
+          if ! command -v rsync >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
+            echo 'rsync and curl are required. Re-run deploy/setup-server.sh so it can install them.' >&2
+            exit 1
+          fi
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+        env:
+          # The default install location is not writable by this runner.
+          # This directory is removed when the job ends. The service does not use it.
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet
+
+      - name: Publish
+        run: |
+          set -euo pipefail
+          rm -rf "${RUNNER_TEMP}/catstream-api-publish"
+          dotnet publish src/CatStream.Api/CatStream.Api.csproj -c Release -r linux-x64 --self-contained true -o "${RUNNER_TEMP}/catstream-api-publish" --nologo
+          test -x "${RUNNER_TEMP}/catstream-api-publish/CatStream.Api"
+
+      - name: Sync
+        run: |
+          set -euo pipefail
+          rsync -a --delete "${RUNNER_TEMP}/catstream-api-publish/" /opt/catstream-api/
+          test -x /opt/catstream-api/CatStream.Api
+
+      - name: Write environment file
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          CATSTREAM_MEDIAMTX_BASE_URL: ${{ vars.CATSTREAM_MEDIAMTX_BASE_URL }}
+          CATSTREAM_CORS_ORIGINS: ${{ vars.CATSTREAM_CORS_ORIGINS }}
+          CATSTREAM_CF_ACCESS_TEAM: ${{ vars.CATSTREAM_CF_ACCESS_TEAM }}
+          CATSTREAM_CF_ACCESS_AUD: ${{ vars.CATSTREAM_CF_ACCESS_AUD }}
+        run: |
+          set -euo pipefail
+          is_blank() {
+            [[ -z "${1//[[:space:]]/}" ]]
+          }
+          if is_blank "${DATABASE_URL:-}"; then
+            echo 'GitHub secret DATABASE_URL is not set.' >&2
+            exit 1
+          fi
+          team_set=0
+          aud_set=0
+          is_blank "${CATSTREAM_CF_ACCESS_TEAM:-}" || team_set=1
+          is_blank "${CATSTREAM_CF_ACCESS_AUD:-}" || aud_set=1
+          if (( team_set != aud_set )); then
+            echo 'Set both CATSTREAM_CF_ACCESS_TEAM and CATSTREAM_CF_ACCESS_AUD, or neither.' >&2
+            exit 1
+          fi
+
+          append_env() {
+            local key=$1
+            local value=$2
+            if [[ "${value}" == *$'\n'* || "${value}" == *$'\r'* ]]; then
+              echo "${key} must be a single line" >&2
+              exit 1
+            fi
+            local escaped=${value}
+            escaped=${escaped//\\/\\\\}
+            escaped=${escaped//\"/\\\"}
+            printf '%s="%s"\n' "${key}" "${escaped}"
+          }
+
+          mediamtx='http://localhost:8888'
+          if ! is_blank "${CATSTREAM_MEDIAMTX_BASE_URL:-}"; then
+            mediamtx="${CATSTREAM_MEDIAMTX_BASE_URL}"
+          fi
+
+          umask 077
+          trap 'rm -f /opt/catstream-api/.deploy-env' EXIT
+          {
+            printf '%s\n' '# Managed by the deploy job. The next deploy overwrites this file.'
+            append_env ASPNETCORE_URLS 'http://127.0.0.1:5080'
+            append_env DATABASE_URL "${DATABASE_URL}"
+            append_env CATSTREAM_MEDIAMTX_BASE_URL "${mediamtx}"
+            if ! is_blank "${CATSTREAM_CORS_ORIGINS:-}"; then
+              append_env CATSTREAM_CORS_ORIGINS "${CATSTREAM_CORS_ORIGINS}"
+            fi
+            if (( team_set == 1 )); then
+              append_env CATSTREAM_CF_ACCESS_TEAM "${CATSTREAM_CF_ACCESS_TEAM}"
+              append_env CATSTREAM_CF_ACCESS_AUD "${CATSTREAM_CF_ACCESS_AUD}"
+            fi
+          } > /opt/catstream-api/.deploy-env
+
+          sudo -n /usr/bin/install -m 600 -o root -g root /opt/catstream-api/.deploy-env /etc/catstream-api/env
+          rm -f /opt/catstream-api/.deploy-env
+          mode="$(stat -c '%a' /etc/catstream-api/env)"
+          owner="$(stat -c '%U:%G' /etc/catstream-api/env)"
+          if [[ "${mode}" != "600" || "${owner}" != "root:root" ]]; then
+            echo "env file must be root:root mode 600 (got ${owner} mode ${mode})" >&2
+            exit 1
+          fi
+
+      - name: Restart
+        run: |
+          set -euo pipefail
+          if ! sudo -n /usr/bin/systemctl restart catstream-api; then
+            echo 'systemctl restart catstream-api failed' >&2
+            sudo -n /usr/bin/journalctl -u catstream-api -n 80 --no-pager >&2 || true
+            exit 1
+          fi
+
+      - name: Health check
+        run: |
+          set -euo pipefail
+          deadline=$((SECONDS + 30))
+          code="000"
+          while (( SECONDS < deadline )); do
+            code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 2 --noproxy '*' http://127.0.0.1:5080/health || true)"
+            if [[ "${code}" == "200" ]]; then
+              echo 'health check returned 200'
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "health check did not return 200 within 30s (last status: ${code})" >&2
+          sudo -n /usr/bin/journalctl -u catstream-api -n 80 --no-pager >&2 || true
+          exit 1

@@ -20,10 +20,10 @@ The process listens on `http://127.0.0.1:5080`. Check `GET /health`.
 ## Publish
 
 ```bash
-dotnet publish src/CatStream.Api/CatStream.Api.csproj -c Release -o /opt/catstream-api
+dotnet publish src/CatStream.Api/CatStream.Api.csproj -c Release -r linux-x64 --self-contained true -o /opt/catstream-api
 ```
 
-Run the published output with `dotnet /opt/catstream-api/CatStream.Api.dll`.
+Run the published apphost, `/opt/catstream-api/CatStream.Api`. The deploy job does this publish and restart. See Deploy.
 
 ## Environment
 
@@ -62,27 +62,61 @@ The listen port is **5080** on **127.0.0.1**. Startup refuses any other host. Lo
 
 ## Deploy
 
-Run the published DLL under systemd on the Ubuntu host. Keep the socket on localhost. Terminate TLS at Cloudflare and point the tunnel at the local port. Do not publish MediaMTX. Video clients call `/api/video/{cameraId}/...` on this API; the API streams HLS from `CATSTREAM_MEDIAMTX_BASE_URL`.
+A push to `main` runs the `test` job, then the `deploy` job on the same self-hosted runner (`[self-hosted, linux]`). A manual `workflow_dispatch` run from `main` does the same. Pull requests only run tests. Deploys share one concurrency group and wait their turn, so a restart is not cancelled mid-flight.
 
-Example unit:
+The publish is self-contained for `linux-x64` (`-r linux-x64 --self-contained true`). `actions/setup-dotnet` installs the SDK into the job's temp directory (`DOTNET_INSTALL_DIR`), and that directory is removed when the job ends. The unit starts `/opt/catstream-api/CatStream.Api`, the apphost from that publish. The apphost includes the runtime, so the service keeps running after the SDK install is gone.
 
-```ini
-[Unit]
-Description=CatStream API
-After=network.target
+### One-time server setup
 
-[Service]
-WorkingDirectory=/opt/catstream-api
-ExecStart=/usr/bin/dotnet /opt/catstream-api/CatStream.Api.dll
-Restart=on-failure
-Environment=ASPNETCORE_ENVIRONMENT=Production
-Environment=ASPNETCORE_URLS=http://127.0.0.1:5080
-Environment=DATABASE_URL=postgres://<DB_USER>:<DB_PASSWORD>@127.0.0.1:5432/<DB_NAME>
-Environment=CATSTREAM_MEDIAMTX_BASE_URL=http://localhost:8888
+On the server, from a checkout of this repo, as the runner user:
 
-[Install]
-WantedBy=multi-user.target
+```bash
+sudo bash deploy/setup-server.sh "$USER"
 ```
+
+The script creates `/opt/catstream-api` (owned by that user) and `/etc/catstream-api`, installs `deploy/catstream-api.service` and `deploy/catstream-api.sudoers` (the sudoers file is checked with `visudo -cf` before it is installed, then `visudo -c` checks the full configuration), and enables `catstream-api`. It does not start the process. The first deploy writes `/etc/catstream-api/env` and starts the service. Run the same command again after the unit or sudoers template changes. If the service is already active, the script restarts it.
+
+The unit runs as the account passed to the script, with `ExecStart=/opt/catstream-api/CatStream.Api`, `Restart=always`, `WorkingDirectory=/opt/catstream-api`, and `EnvironmentFile=/etc/catstream-api/env`. Sandboxing is `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, and a private `/tmp`. `HOME` is `/var/lib/catstream-api` (`StateDirectory=`) so the process still has a writable directory. `MemoryDenyWriteExecute` stays off so the .NET JIT can emit code. The env file is mode `600`, owned by root, and is not in git.
+
+### Secret and variables
+
+Set the database URL with an interactive prompt. Do not put the value on the command line:
+
+```bash
+gh secret set DATABASE_URL -R yeifermp-dev/catstream-api
+```
+
+`DATABASE_URL` is a `postgres://` URL or an Npgsql connection string. The deploy job stops if the secret is missing, and it does not print the value.
+
+Optional repository variables. Each command prompts for the value. Set one only when you need it:
+
+```bash
+gh variable set CATSTREAM_MEDIAMTX_BASE_URL -R yeifermp-dev/catstream-api
+gh variable set CATSTREAM_CORS_ORIGINS -R yeifermp-dev/catstream-api
+gh variable set CATSTREAM_CF_ACCESS_TEAM -R yeifermp-dev/catstream-api
+gh variable set CATSTREAM_CF_ACCESS_AUD -R yeifermp-dev/catstream-api
+```
+
+| Variable | If unset |
+| --- | --- |
+| `CATSTREAM_MEDIAMTX_BASE_URL` | `http://localhost:8888` |
+| `CATSTREAM_CORS_ORIGINS` | omitted; no browser origins |
+| `CATSTREAM_CF_ACCESS_TEAM` | omitted; the Cloudflare Access JWT check stays off |
+| `CATSTREAM_CF_ACCESS_AUD` | omitted |
+
+Set `CATSTREAM_CF_ACCESS_TEAM` and `CATSTREAM_CF_ACCESS_AUD` together. Every deploy writes `ASPNETCORE_URLS=http://127.0.0.1:5080`.
+
+### Status and logs
+
+```bash
+sudo systemctl status catstream-api --no-pager
+sudo journalctl -u catstream-api -n 80 --no-pager
+curl -fsS --noproxy '*' http://127.0.0.1:5080/health
+```
+
+The runner user can run those `systemctl` and `journalctl` commands, and `systemctl restart catstream-api`, without a password. `/health` returns HTTP 200 when the process and the database are up. The deploy job polls that URL for about 30 seconds and fails, printing the last journal lines, if it never returns 200.
+
+Keep the socket on localhost. Terminate TLS at Cloudflare and point the tunnel at the local port. Do not publish MediaMTX. Video clients call `/api/video/{cameraId}/...` on this API; the API streams HLS from `CATSTREAM_MEDIAMTX_BASE_URL`.
 
 Example tunnel ingress (hostname is yours):
 
@@ -139,4 +173,4 @@ export CATSTREAM_TEST_DATABASE_URL='Host=127.0.0.1;Port=5432;Username=<DB_USER>;
 dotnet test CatStream.slnx
 ```
 
-CI runs on a self-hosted Linux runner. A PostgreSQL 16 container is published on `127.0.0.1:55433` so it does not use the runner's existing server on port 5432. There is no deploy job.
+CI runs on a self-hosted Linux runner. A PostgreSQL 16 container is published on `127.0.0.1:55433` so it does not use the runner's existing server on port 5432. Pushes to `main` deploy after this job passes. See Deploy.

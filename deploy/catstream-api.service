@@ -1,0 +1,45 @@
+# Template. deploy/setup-server.sh fills in the runner account and group,
+# then copies this file to /etc/systemd/system/catstream-api.service.
+# Secrets stay in /etc/catstream-api/env (mode 600), which is not in git.
+
+[Unit]
+Description=CatStream API
+After=network.target
+
+[Service]
+Type=simple
+User=__RUNNER_USER__
+Group=__RUNNER_GROUP__
+WorkingDirectory=/opt/catstream-api
+ExecStart=/opt/catstream-api/CatStream.Api
+Restart=always
+RestartSec=2
+KillSignal=SIGINT
+TimeoutStopSec=20
+SyslogIdentifier=catstream-api
+Environment=ASPNETCORE_ENVIRONMENT=Production
+Environment=DOTNET_PRINT_TELEMETRY_MESSAGE=false
+Environment=HOME=/var/lib/catstream-api
+EnvironmentFile=/etc/catstream-api/env
+# Writable directory for the service user. ProtectHome hides the real home.
+StateDirectory=catstream-api
+
+# MemoryDenyWriteExecute is intentionally unset. The .NET JIT writes executable pages.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,7 @@
+# Template. deploy/setup-server.sh fills in the runner account and installs this
+# file as /etc/sudoers.d/catstream-api after visudo -cf succeeds.
+# Passwordless commands for the deploy job, plus status and logs.
+
+Cmnd_Alias CATSTREAM_DEPLOY = /usr/bin/systemctl restart catstream-api, /usr/bin/systemctl status catstream-api, /usr/bin/systemctl status catstream-api --no-pager, /usr/bin/journalctl -u catstream-api -n 80 --no-pager, /usr/bin/install -m 600 -o root -g root /opt/catstream-api/.deploy-env /etc/catstream-api/env
+
+__RUNNER_USER__ ALL=(root) NOPASSWD: CATSTREAM_DEPLOY
