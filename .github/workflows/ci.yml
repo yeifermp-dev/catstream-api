@@ -81,6 +81,8 @@ jobs:
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           CATSTREAM_MEDIAMTX_BASE_URL: ${{ vars.CATSTREAM_MEDIAMTX_BASE_URL }}
+          CATSTREAM_CAMERA_IDS: ${{ vars.CATSTREAM_CAMERA_IDS }}
+          CATSTREAM_WEB_ROOT: ${{ vars.CATSTREAM_WEB_ROOT }}
           CATSTREAM_CORS_ORIGINS: ${{ vars.CATSTREAM_CORS_ORIGINS }}
           CATSTREAM_CF_ACCESS_TEAM: ${{ vars.CATSTREAM_CF_ACCESS_TEAM }}
           CATSTREAM_CF_ACCESS_AUD: ${{ vars.CATSTREAM_CF_ACCESS_AUD }}
@@ -127,6 +129,12 @@ jobs:
             append_env ASPNETCORE_URLS 'http://127.0.0.1:5080'
             append_env DATABASE_URL "${DATABASE_URL}"
             append_env CATSTREAM_MEDIAMTX_BASE_URL "${mediamtx}"
+            if ! is_blank "${CATSTREAM_CAMERA_IDS:-}"; then
+              append_env CATSTREAM_CAMERA_IDS "${CATSTREAM_CAMERA_IDS}"
+            fi
+            if ! is_blank "${CATSTREAM_WEB_ROOT:-}"; then
+              append_env CATSTREAM_WEB_ROOT "${CATSTREAM_WEB_ROOT}"
+            fi
             if ! is_blank "${CATSTREAM_CORS_ORIGINS:-}"; then
               append_env CATSTREAM_CORS_ORIGINS "${CATSTREAM_CORS_ORIGINS}"
             fi

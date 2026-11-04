@@ -92,6 +92,8 @@ Optional repository variables. Each command prompts for the value. Set one only 
 
 ```bash
 gh variable set CATSTREAM_MEDIAMTX_BASE_URL -R yeifermp-dev/catstream-api
+gh variable set CATSTREAM_CAMERA_IDS -R yeifermp-dev/catstream-api
+gh variable set CATSTREAM_WEB_ROOT -R yeifermp-dev/catstream-api
 gh variable set CATSTREAM_CORS_ORIGINS -R yeifermp-dev/catstream-api
 gh variable set CATSTREAM_CF_ACCESS_TEAM -R yeifermp-dev/catstream-api
 gh variable set CATSTREAM_CF_ACCESS_AUD -R yeifermp-dev/catstream-api
@@ -100,11 +102,13 @@ gh variable set CATSTREAM_CF_ACCESS_AUD -R yeifermp-dev/catstream-api
 | Variable | If unset |
 | --- | --- |
 | `CATSTREAM_MEDIAMTX_BASE_URL` | `http://localhost:8888` |
+| `CATSTREAM_CAMERA_IDS` | omitted; the API keeps `cam1,cam2` |
+| `CATSTREAM_WEB_ROOT` | omitted; the mobile web export is not served |
 | `CATSTREAM_CORS_ORIGINS` | omitted; no browser origins |
 | `CATSTREAM_CF_ACCESS_TEAM` | omitted; the Cloudflare Access JWT check stays off |
 | `CATSTREAM_CF_ACCESS_AUD` | omitted |
 
-Set `CATSTREAM_CF_ACCESS_TEAM` and `CATSTREAM_CF_ACCESS_AUD` together. Every deploy writes `ASPNETCORE_URLS=http://127.0.0.1:5080`.
+Set `CATSTREAM_CF_ACCESS_TEAM` and `CATSTREAM_CF_ACCESS_AUD` together. `CATSTREAM_CAMERA_IDS` and `CATSTREAM_WEB_ROOT` are written only when non-blank. `CATSTREAM_WEB_ROOT` is the directory of the published mobile web export. Every deploy writes `ASPNETCORE_URLS=http://127.0.0.1:5080`.
 
 ### Status and logs
 
