@@ -18,6 +18,9 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.x
+        env:
+          # The default install location is not writable by this runner.
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet
 
       - name: Start test database
         run: bash .github/workflows/start-test-db.sh
