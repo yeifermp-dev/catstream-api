@@ -1,0 +1,30 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: [self-hosted, linux]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Start test database
+        run: bash .github/workflows/start-test-db.sh
+
+      - name: Test
+        run: dotnet test CatStream.slnx -c Release --nologo
+
+      - name: Stop test database
+        if: always()
+        run: docker rm -f catstream-pg-test >/dev/null 2>&1 || true

@@ -1,1 +1,141 @@
-# catstream-api
+# CatStream API
+
+Small read-only HTTP API for the pet-feeder camera monitor. It replaces the backend role of the legacy Flask hub. A separate vision worker writes PostgreSQL; this process only reads those tables and proxies HLS from MediaMTX. It is meant to run on an Ubuntu server, bound to localhost, with a Cloudflare Tunnel in front.
+
+Stack: ASP.NET Core minimal APIs on the current .NET LTS (.NET 10).
+
+## Run locally
+
+Install the .NET 10 SDK and PostgreSQL. The API does not create tables. Point it at a database the vision worker already migrated.
+
+```bash
+export DATABASE_URL='postgres://<DB_USER>:<DB_PASSWORD>@127.0.0.1:5432/<DB_NAME>'
+dotnet run --project src/CatStream.Api
+```
+
+The process listens on `http://127.0.0.1:5080`. Check `GET /health`.
+
+`postgres://` and `postgresql://` URLs are accepted, including `sslmode`. A standard Npgsql connection string works too.
+
+## Publish
+
+```bash
+dotnet publish src/CatStream.Api/CatStream.Api.csproj -c Release -o /opt/catstream-api
+```
+
+Run the published output with `dotnet /opt/catstream-api/CatStream.Api.dll`.
+
+## Environment
+
+Values wrapped as `<PLACEHOLDER>` in `src/CatStream.Api/appsettings.json` are ignored. Empty values are ignored. Environment variables override the sample file.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `ASPNETCORE_URLS` | `http://127.0.0.1:5080` | Listen URL. Must be `127.0.0.1` or `localhost`. |
+| `CATSTREAM_URLS` | unset | Used only when `ASPNETCORE_URLS` is unset. Same loopback rule. |
+| `ASPNETCORE_ENVIRONMENT` | `Production` | Standard ASP.NET environment name. `dotnet run` uses `Development` via `launchSettings.json`. |
+| `DATABASE_URL` | unset | `postgres://` URL or Npgsql connection string. Required for data endpoints. |
+| `CATSTREAM_CONNECTION_STRING` | unset | Used when `DATABASE_URL` is unset. |
+| `ConnectionStrings__Database` | unset | ASP.NET alias used when the two variables above are unset. |
+| `CATSTREAM_MEDIAMTX_BASE_URL` | `http://localhost:8888` | MediaMTX HLS origin. Never publish this port. |
+| `CatStream__MediaMtxBaseUrl` | same | ASP.NET alias, lower priority than `CATSTREAM_MEDIAMTX_BASE_URL`. |
+| `CATSTREAM_CAMERAS` | `cam1\|Food bowl\|food;cam2\|Water bowl\|water` | `id\|name\|kind` entries separated by `;`. `kind` is `food` or `water`. |
+| `CatStream__Cameras` | same | ASP.NET alias. |
+| `CATSTREAM_CAMERA_IDS` | ids from `CATSTREAM_CAMERAS` | Comma-separated video proxy allow-list. |
+| `CatStream__CameraIds` | same | ASP.NET alias. |
+| `CATSTREAM_CORS_ORIGINS` | empty (no browser origins) | Comma-separated absolute origins, for a future Expo web app. |
+| `CatStream__CorsOrigins` | same | ASP.NET alias. |
+| `CATSTREAM_ENTRA_ENABLED` | auto | `true` or `false`. When unset, Entra turns on only if a tenant id and a client id or audience are set. |
+| `CatStream__EntraEnabled` | same | ASP.NET alias. |
+| `AZURE_TENANT_ID` | unset | Entra tenant id. |
+| `AzureAd__TenantId` | same | ASP.NET alias. |
+| `AZURE_CLIENT_ID` | unset | Entra application (client) id. |
+| `AzureAd__ClientId` | same | ASP.NET alias. |
+| `AZURE_AUDIENCE` | the client id, when Entra is on and this is unset | Expected access-token audience. |
+| `AzureAd__Audience` | same | ASP.NET alias. |
+| `CATSTREAM_CF_ACCESS_TEAM` | unset | Cloudflare Access team name, or `<team>.cloudflareaccess.com`. |
+| `CatStream__CloudflareAccessTeam` | same | ASP.NET alias. |
+| `CATSTREAM_CF_ACCESS_AUD` | unset | Cloudflare Access application AUD tag. |
+| `CatStream__CloudflareAccessAud` | same | ASP.NET alias. |
+
+The listen port is **5080** on **127.0.0.1**. Startup refuses any other host. Logs are structured JSON on stdout.
+
+## Deploy
+
+Run the published DLL under systemd on the Ubuntu host. Keep the socket on localhost. Terminate TLS at Cloudflare and point the tunnel at the local port. Do not publish MediaMTX. Video clients call `/api/video/{cameraId}/...` on this API; the API streams HLS from `CATSTREAM_MEDIAMTX_BASE_URL`.
+
+Example unit:
+
+```ini
+[Unit]
+Description=CatStream API
+After=network.target
+
+[Service]
+WorkingDirectory=/opt/catstream-api
+ExecStart=/usr/bin/dotnet /opt/catstream-api/CatStream.Api.dll
+Restart=on-failure
+Environment=ASPNETCORE_ENVIRONMENT=Production
+Environment=ASPNETCORE_URLS=http://127.0.0.1:5080
+Environment=DATABASE_URL=postgres://<DB_USER>:<DB_PASSWORD>@127.0.0.1:5432/<DB_NAME>
+Environment=CATSTREAM_MEDIAMTX_BASE_URL=http://localhost:8888
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Example tunnel ingress (hostname is yours):
+
+```yaml
+ingress:
+  - hostname: api.example.com
+    service: http://127.0.0.1:5080
+  - service: http_status:404
+```
+
+`cloudflared tunnel --url http://127.0.0.1:5080` is enough for a quick tunnel. MediaMTX stays on localhost.
+
+## Auth modes
+
+`/health` is always anonymous. It checks database connectivity and returns `{ "status": "ok"|"degraded", "database": "ok"|"error" }`. A failed check uses HTTP 503.
+
+1. **Edge only (default).** Entra and the Cloudflare Access JWT check are off. Put Cloudflare Access in front of the tunnel. This process trusts that path and does not inspect tokens.
+2. **Microsoft Entra ID.** Set `AZURE_TENANT_ID` and `AZURE_CLIENT_ID` or `AZURE_AUDIENCE` (or set `CATSTREAM_ENTRA_ENABLED=true` with those values). The API validates the bearer JWT with Microsoft.Identity.Web. Other routes then require `Authorization: Bearer`.
+3. **Cloudflare Access JWT.** Set `CATSTREAM_CF_ACCESS_TEAM` and `CATSTREAM_CF_ACCESS_AUD`. The API validates `Cf-Access-Jwt-Assertion` against `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`.
+4. **Both.** When both are configured, a request must pass both checks.
+
+## HTTP API
+
+JSON, camelCase.
+
+- `GET /health`
+- `GET /api/cameras`
+- `GET /api/events?limit=50&before=<ISO-8601>&cameraId=<id>` (`limit` defaults to 50, maximum 200)
+- `GET /api/stats/daily?date=YYYY-MM-DD&tz=<IANA>`
+- `GET /api/video/{cameraId}/{path}` proxies MediaMTX HLS playlists and segments
+
+Camera display names and `food` / `water` kinds come from `CATSTREAM_CAMERAS`. Online state and `lastSeenAt` come from `camera_status`. Cat names and activities are parsed from worker labels (`<cat>_eating`, `<cat>_drinking`, `cat_present`, `human`, `empty`). They are not hard-coded. Daily eating and drinking counts are the number of matching events whose `started_at` falls on that calendar date in the requested timezone.
+
+`hlsUrl` is relative, for example `/api/video/cam1/index.m3u8`. Playlist references are rewritten so a browser or app that resolves a relative segment, or an absolute MediaMTX URL, still requests it through this proxy.
+
+## Schema
+
+This service does not create or alter tables. Integration tests create a disposable copy from `tests/CatStream.Api.Tests/Fixtures/001_init.sql`.
+
+That file is the read model taken from the vision worker migration `migrations/001_init.sql` (`catstream_vision/db.py` writes it; labels are defined in `catstream_vision/labels.py` and `training/labels.py`). This environment could not read the worker repository, so the fixture is the assumed shape rather than a verified byte copy:
+
+- `camera_status (camera_id, status, last_seen_at, updated_at)`
+- `events (id, camera_id, label, confidence, started_at, ended_at, created_at)`
+
+`status` is expected to be `online`, `offline`, or `unknown`. Any other value is returned as `unknown`. `name` and `kind` are not read from the database. If the worker schema differs, change these queries to match it; do not migrate the worker from this repo.
+
+Labels this parser does not recognize are omitted from `/api/events` and from daily counts. `confidence` and `endedAt` are JSON null when the worker stored null. `cat_present`, `human`, and `empty` have a null `cat`.
+
+## Tests
+
+```bash
+export CATSTREAM_TEST_DATABASE_URL='Host=127.0.0.1;Port=5432;Username=<DB_USER>;Password=<DB_PASSWORD>;Database=<DB_NAME>'
+dotnet test CatStream.slnx
+```
+
+CI runs on a self-hosted Linux runner. A PostgreSQL 16 container is published on `127.0.0.1:55433` so it does not use the runner's existing server on port 5432. There is no deploy job.
