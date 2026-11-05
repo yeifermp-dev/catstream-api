@@ -206,7 +206,9 @@ Camera `name` comes from `cameras.name`. `kind` is `food`, `water`, or `room`. A
 
 `/api` error responses use a small JSON body. Authentication failures return `{ "error": "unauthorized" }` for 401 and 403. An unknown `/api` path returns `{ "error": "not_found" }`. A malformed `/api` request returns `{ "error": "bad_request" }` when the handler does not already include a more specific reason. Validation failures keep that short reason in the same `error` field, for example `limit must be between 1 and 200`.
 
-`hlsUrl` is relative, for example `/api/video/cam1/index.m3u8`. Playlist references are rewritten so a browser or app that resolves a relative segment, or an absolute MediaMTX URL, still requests it through this proxy.
+`hlsUrl` is relative, for example `/api/video/cam1/index.m3u8`. Playlist references are rewritten so a browser or app that resolves a relative segment, a root-relative path, or an absolute MediaMTX URL, still requests it through this proxy. Query strings are kept in both directions.
+
+MediaMTX v1.18 and later answers `index.m3u8` with `302 Location: /{camera}/index.m3u8?cookieCheck=1` and `Set-Cookie: cookieCheck=1`. The follow-up sets `hlsSession` when that cookie is present, and otherwise puts `session` on playlist URIs. Variant playlists, `init.mp4`, and segments do not redirect; without `hlsSession` or `session` they are rejected. The proxy finishes that cookie check itself, so the browser receives the playlist. It forwards only the `cookieCheck` and `hlsSession` cookies, and any cookie it returns uses `Path=/api/video/{cameraId}/`. A `Location` from the origin is not sent to the client. No new setting controls this.
 
 ## Push notifications
 

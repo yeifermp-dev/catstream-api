@@ -57,6 +57,7 @@ builder.Services.AddHttpClient<VideoProxy>(client =>
 }).ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
 {
     AllowAutoRedirect = false,
+    UseCookies = false,
     AutomaticDecompression = DecompressionMethods.None,
 });
 builder.Services.AddHttpClient("cloudflare-access", client => client.Timeout = TimeSpan.FromSeconds(5));

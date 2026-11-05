@@ -230,6 +230,254 @@ public class ApiIntegrationTests
     }
 
     [Fact]
+    public async Task VideoProxyCompletesTheMediaMtxCookieCheck()
+    {
+        const string session = "11111111-1111-4111-8111-111111111111";
+        var calls = new List<UpstreamCall>();
+        var holder = new UriHolder();
+        var upstreamBuilder = WebApplication.CreateBuilder();
+        upstreamBuilder.WebHost.UseUrls("http://127.0.0.1:0");
+        upstreamBuilder.Logging.ClearProviders();
+        var upstream = upstreamBuilder.Build();
+        upstream.Use(async (context, next) =>
+        {
+            var call = new UpstreamCall
+            {
+                Path = context.Request.Path.Value ?? "",
+                Query = context.Request.QueryString.Value ?? "",
+                Cookie = context.Request.Headers.Cookie.ToString(),
+            };
+            lock (calls)
+            {
+                calls.Add(call);
+            }
+
+            await next();
+            call.Status = context.Response.StatusCode;
+        });
+        upstream.MapGet("/cam1/index.m3u8", (HttpContext context) =>
+        {
+            if (!HasCookie(context, "cookieCheck", "1"))
+            {
+                var extra = context.Request.QueryString.Value;
+                var location = "/cam1/index.m3u8?cookieCheck=1";
+                if (!string.IsNullOrEmpty(extra) && extra != "?")
+                {
+                    location += "&" + extra.TrimStart('?');
+                }
+
+                context.Response.StatusCode = StatusCodes.Status302Found;
+                context.Response.Headers.Location = location;
+                context.Response.Headers.Append("Set-Cookie", "cookieCheck=1; Path=/cam1; HttpOnly; Secure; SameSite=None; Partitioned");
+                return Task.CompletedTask;
+            }
+
+            var body = string.Join(
+                '\n',
+                "#EXTM3U",
+                "#EXT-X-STREAM-INF:BANDWIDTH=1000",
+                "video_stream.m3u8?session=" + session,
+                "#EXT-X-STREAM-INF:BANDWIDTH=2000",
+                holder.BaseUrl + "/cam1/alt_stream.m3u8?session=" + session,
+                "#EXT-X-STREAM-INF:BANDWIDTH=3000",
+                "/cam1/main_stream.m3u8?session=" + session + "&extra=1",
+                "#EXT-X-STREAM-INF:BANDWIDTH=4000",
+                "plain_stream.m3u8",
+                "");
+            context.Response.ContentType = "application/vnd.apple.mpegurl";
+            context.Response.Headers.Append("Set-Cookie", "hlsSession=" + session + "; Path=/cam1; HttpOnly; Secure; SameSite=None; Partitioned");
+            return context.Response.WriteAsync(body);
+        });
+        upstream.MapGet("/cam1/{name}", (HttpContext context, string name) =>
+        {
+            if (name is "off.m3u8")
+            {
+                context.Response.StatusCode = StatusCodes.Status302Found;
+                context.Response.Headers.Location = "/secret.ts";
+                return Task.CompletedTask;
+            }
+
+            if (name is "away.m3u8")
+            {
+                context.Response.StatusCode = StatusCodes.Status302Found;
+                context.Response.Headers.Location = "http://127.0.0.1:1/cam1/index.m3u8";
+                return Task.CompletedTask;
+            }
+
+            if (!HasSession(context, session))
+            {
+                context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                return Task.CompletedTask;
+            }
+
+            if (name is "video_stream.m3u8" or "alt_stream.m3u8" or "main_stream.m3u8" or "plain_stream.m3u8")
+            {
+                var body = string.Join(
+                    '\n',
+                    "#EXTM3U",
+                    "#EXT-X-MAP:URI=\"" + holder.BaseUrl + "/cam1/init.mp4?session=" + session + "\"",
+                    "#EXTINF:1,",
+                    "seg001.m4s?session=" + session,
+                    "#EXTINF:1,",
+                    "/cam1/seg002.ts?session=" + session,
+                    "#EXTINF:1,",
+                    "seg003.mp4?session=" + session,
+                    "");
+                context.Response.ContentType = "application/vnd.apple.mpegurl";
+                return context.Response.WriteAsync(body);
+            }
+
+            var bytes = name switch
+            {
+                "init.mp4" => new byte[] { 1, 0, 0 },
+                "seg001.m4s" => new byte[] { 2, 0, 0 },
+                "seg002.ts" => new byte[] { 3, 0, 0 },
+                "seg003.mp4" => new byte[] { 4, 0, 0 },
+                _ => null,
+            };
+            if (bytes is null)
+            {
+                context.Response.StatusCode = StatusCodes.Status404NotFound;
+                return Task.CompletedTask;
+            }
+
+            context.Response.ContentType = name.EndsWith(".ts", StringComparison.Ordinal) ? "video/mp2t" : "video/mp4";
+            return context.Response.Body.WriteAsync(bytes).AsTask();
+        });
+        await upstream.StartAsync();
+        holder.BaseUrl = upstream.Urls.Single().TrimEnd('/');
+
+        try
+        {
+            await using var factory = CreateFactory(_postgres.ConnectionString, ("CATSTREAM_MEDIAMTX_BASE_URL", holder.BaseUrl));
+            using var client = factory.CreateClient(new WebApplicationFactoryClientOptions
+            {
+                AllowAutoRedirect = false,
+                HandleCookies = false,
+            });
+
+            var index = new HttpRequestMessage(HttpMethod.Get, "/api/video/cam1/index.m3u8?track=main");
+            index.Headers.TryAddWithoutValidation("Cookie", "theme=dark");
+            var playlist = await client.SendAsync(index);
+            Assert.Equal(HttpStatusCode.OK, playlist.StatusCode);
+            AssertLocationStaysOnCamera(playlist, "cam1");
+            Assert.False(playlist.Headers.Contains("Location"));
+            var playlistText = await playlist.Content.ReadAsStringAsync();
+            var expectedPlaylist = string.Join(
+                '\n',
+                "#EXTM3U",
+                "#EXT-X-STREAM-INF:BANDWIDTH=1000",
+                "video_stream.m3u8?session=" + session,
+                "#EXT-X-STREAM-INF:BANDWIDTH=2000",
+                "alt_stream.m3u8?session=" + session,
+                "#EXT-X-STREAM-INF:BANDWIDTH=3000",
+                "main_stream.m3u8?session=" + session + "&extra=1",
+                "#EXT-X-STREAM-INF:BANDWIDTH=4000",
+                "plain_stream.m3u8?session=" + session,
+                "");
+            Assert.Equal(expectedPlaylist, playlistText);
+            Assert.DoesNotContain(holder.BaseUrl!, playlistText);
+            Assert.True(playlist.Headers.TryGetValues("Set-Cookie", out var setCookies));
+            var sessionCookie = Assert.Single(setCookies);
+            Assert.Equal(
+                "hlsSession=" + session + "; Path=/api/video/cam1/; HttpOnly; Secure; SameSite=None; Partitioned",
+                sessionCookie);
+            Assert.DoesNotContain("Path=/cam1;", sessionCookie, StringComparison.Ordinal);
+
+            UpstreamCall[] seen;
+            lock (calls)
+            {
+                seen = calls.ToArray();
+            }
+
+            Assert.Equal(2, seen.Length);
+            Assert.Equal("/cam1/index.m3u8", seen[0].Path);
+            Assert.Equal("?track=main", seen[0].Query);
+            Assert.Equal("", seen[0].Cookie);
+            Assert.Equal(StatusCodes.Status302Found, seen[0].Status);
+            Assert.Equal("/cam1/index.m3u8", seen[1].Path);
+            Assert.Equal("?cookieCheck=1&track=main", seen[1].Query);
+            Assert.Equal("cookieCheck=1", seen[1].Cookie);
+            Assert.Equal(StatusCodes.Status200OK, seen[1].Status);
+
+            var variant = await SendVideoAsync(client, "/api/video/cam1/video_stream.m3u8?session=" + session, session);
+            Assert.Equal(HttpStatusCode.OK, variant.StatusCode);
+            AssertLocationStaysOnCamera(variant, "cam1");
+            var variantText = await variant.Content.ReadAsStringAsync();
+            var expectedVariant = string.Join(
+                '\n',
+                "#EXTM3U",
+                "#EXT-X-MAP:URI=\"init.mp4?session=" + session + "\"",
+                "#EXTINF:1,",
+                "seg001.m4s?session=" + session,
+                "#EXTINF:1,",
+                "seg002.ts?session=" + session,
+                "#EXTINF:1,",
+                "seg003.mp4?session=" + session,
+                "");
+            Assert.Equal(expectedVariant, variantText);
+            Assert.DoesNotContain(holder.BaseUrl!, variantText);
+
+            var plain = await SendVideoAsync(client, "/api/video/cam1/plain_stream.m3u8?session=" + session, session);
+            Assert.Equal(HttpStatusCode.OK, plain.StatusCode);
+            Assert.Equal(expectedVariant, await plain.Content.ReadAsStringAsync());
+
+            var main = await SendVideoAsync(client, "/api/video/cam1/main_stream.m3u8?session=" + session + "&extra=1", session);
+            Assert.Equal(HttpStatusCode.OK, main.StatusCode);
+            Assert.Equal(expectedVariant, await main.Content.ReadAsStringAsync());
+
+            Assert.Equal(new byte[] { 1, 0, 0 }, await ReadVideoAsync(client, "/api/video/cam1/init.mp4?session=" + session, session, "video/mp4"));
+            Assert.Equal(new byte[] { 2, 0, 0 }, await ReadVideoAsync(client, "/api/video/cam1/seg001.m4s?session=" + session, session, "video/mp4"));
+            Assert.Equal(new byte[] { 3, 0, 0 }, await ReadVideoAsync(client, "/api/video/cam1/seg002.ts?session=" + session, session, "video/mp2t"));
+            Assert.Equal(new byte[] { 4, 0, 0 }, await ReadVideoAsync(client, "/api/video/cam1/seg003.mp4?session=" + session, session, "video/mp4"));
+
+            var bare = await client.GetAsync("/api/video/cam1/seg003.mp4");
+            Assert.Equal(HttpStatusCode.Unauthorized, bare.StatusCode);
+            AssertLocationStaysOnCamera(bare, "cam1");
+
+            var offCamera = await client.GetAsync("/api/video/cam1/off.m3u8");
+            Assert.Equal(HttpStatusCode.BadGateway, offCamera.StatusCode);
+            Assert.Equal("upstream redirect", (await ReadAsync(offCamera)).GetProperty("error").GetString());
+            AssertLocationStaysOnCamera(offCamera, "cam1");
+            Assert.False(offCamera.Headers.Contains("Location"));
+
+            var offOrigin = await client.GetAsync("/api/video/cam1/away.m3u8");
+            Assert.Equal(HttpStatusCode.BadGateway, offOrigin.StatusCode);
+            Assert.Equal("upstream redirect", (await ReadAsync(offOrigin)).GetProperty("error").GetString());
+            Assert.False(offOrigin.Headers.Contains("Location"));
+            Assert.DoesNotContain("127.0.0.1:1", await offOrigin.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+
+            lock (calls)
+            {
+                Assert.All(calls, call =>
+                {
+                    Assert.StartsWith("/cam1/", call.Path, StringComparison.Ordinal);
+                    Assert.DoesNotContain("theme", call.Cookie, StringComparison.Ordinal);
+                    Assert.DoesNotContain("secret", call.Path, StringComparison.Ordinal);
+                });
+                Assert.Contains(calls, call => call.Path == "/cam1/video_stream.m3u8" && call.Query == "?session=" + session && call.Cookie == "hlsSession=" + session && call.Status == StatusCodes.Status200OK);
+                Assert.Contains(calls, call => call.Path == "/cam1/main_stream.m3u8" && call.Query == "?session=" + session + "&extra=1" && call.Status == StatusCodes.Status200OK);
+                Assert.Contains(calls, call => call.Path == "/cam1/init.mp4" && call.Query == "?session=" + session && call.Status == StatusCodes.Status200OK);
+                Assert.Contains(calls, call => call.Path == "/cam1/seg001.m4s" && call.Query == "?session=" + session && call.Status == StatusCodes.Status200OK);
+                Assert.Contains(calls, call => call.Path == "/cam1/seg002.ts" && call.Query == "?session=" + session && call.Status == StatusCodes.Status200OK);
+                Assert.Contains(calls, call => call.Path == "/cam1/seg003.mp4" && call.Query == "?session=" + session && call.Status == StatusCodes.Status200OK);
+                Assert.Contains(calls, call => call.Path == "/cam1/seg003.mp4" && call.Query == "" && call.Status == StatusCodes.Status401Unauthorized);
+                Assert.DoesNotContain(calls, call => call.Path == "/secret.ts");
+            }
+
+            var unknown = await client.GetAsync("/api/video/cam9/index.m3u8");
+            Assert.Equal(HttpStatusCode.NotFound, unknown.StatusCode);
+            var traversal = await client.SendAsync(new HttpRequestMessage(HttpMethod.Get, "/api/video/cam1/%2e%2e%2fsecret.ts"));
+            Assert.Equal(HttpStatusCode.BadRequest, traversal.StatusCode);
+        }
+        finally
+        {
+            await upstream.StopAsync();
+            await upstream.DisposeAsync();
+        }
+    }
+
+    [Fact]
     public async Task CloudflareAccessProtectsApiAndVideoButNotHealth()
     {
         await using var factory = CreateFactory(
@@ -328,6 +576,59 @@ public class ApiIntegrationTests
         return new ApiFactory(settings);
     }
 
+    private static void AssertLocationStaysOnCamera(HttpResponseMessage response, string cameraId)
+    {
+        if (!response.Headers.TryGetValues("Location", out var locations))
+        {
+            return;
+        }
+
+        foreach (var location in locations)
+        {
+            Assert.StartsWith("/api/video/" + cameraId + "/", location, StringComparison.Ordinal);
+        }
+    }
+
+    private static async Task<HttpResponseMessage> SendVideoAsync(HttpClient client, string path, string session)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Get, path);
+        request.Headers.TryAddWithoutValidation("Cookie", "hlsSession=" + session);
+        var response = await client.SendAsync(request);
+        AssertLocationStaysOnCamera(response, "cam1");
+        return response;
+    }
+
+    private static async Task<byte[]> ReadVideoAsync(HttpClient client, string path, string session, string mediaType)
+    {
+        var response = await SendVideoAsync(client, path, session);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(mediaType, response.Content.Headers.ContentType?.MediaType);
+        return await response.Content.ReadAsByteArrayAsync();
+    }
+
+    private static bool HasCookie(HttpContext context, string name, string value)
+    {
+        return HasPair(context.Request.Headers.Cookie.ToString(), name, value);
+    }
+
+    private static bool HasSession(HttpContext context, string session)
+    {
+        return context.Request.Query["session"] == session && HasCookie(context, "hlsSession", session);
+    }
+
+    private static bool HasPair(string header, string name, string value)
+    {
+        foreach (var part in header.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (part == name + "=" + value)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static async Task<JsonElement> ReadAsync(HttpResponseMessage response)
     {
         var json = await response.Content.ReadAsStringAsync();
@@ -345,6 +646,14 @@ public class ApiIntegrationTests
     private sealed class UriHolder
     {
         public string? BaseUrl { get; set; }
+    }
+
+    private sealed class UpstreamCall
+    {
+        public string Path { get; set; } = "";
+        public string Query { get; set; } = "";
+        public string Cookie { get; set; } = "";
+        public int Status { get; set; }
     }
 }
 
