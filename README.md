@@ -208,6 +208,52 @@ Camera `name` comes from `cameras.name`. `kind` is `food`, `water`, or `room`. A
 
 `hlsUrl` is relative, for example `/api/video/cam1/index.m3u8`. Playlist references are rewritten so a browser or app that resolves a relative segment, or an absolute MediaMTX URL, still requests it through this proxy.
 
+## Push notifications
+
+The mobile app registers an Expo push token with this API. Delivery is off until `CATSTREAM_PUSH_ENABLED=true`. The sender then polls `events` for rows newer than a stored cursor. The first poll records the cursor and does not notify for rows that already exist. Later rows can send a notification. If no token is registered, the cursor still advances, so a later registration does not receive that backlog.
+
+By default only `eating` events are sent, for every camera. A `present` row is not notified. `CATSTREAM_PUSH_ACTIVITIES` can be `eating`, `drinking`, or both. `CATSTREAM_PUSH_CAMERAS` limits the camera ids. Each event id is sent at most once. The same cat is not notified again until `CATSTREAM_PUSH_MIN_INTERVAL_SECONDS` has passed (default 900). The text is `<cat> is <activity>`, for example an eating row becomes `<cat> is eating`. The data payload is `{ "eventId", "cameraId" }`.
+
+Tokens are stored in API-owned tables from `src/CatStream.Api/Migrations/002_push.sql`. That file does not change the vision worker schema. Apply it once before enabling push:
+
+```bash
+DATABASE_URL='postgres://<DB_USER>:<DB_PASSWORD>@127.0.0.1:5432/<DB_NAME>' /opt/catstream-api/CatStream.Api migrate
+```
+
+`CATSTREAM_MIGRATE=true` runs the same script on startup. It is safe to run again. Today the API role only needs `SELECT` on the worker tables. The migrate command needs `CREATE` on schema `public` (a read-only role cannot create tables). If that role owns the new tables, it already has the rights it needs. If a different role serves the API, grant:
+
+```sql
+GRANT SELECT, INSERT, UPDATE, DELETE ON push_tokens TO <DB_USER>;
+GRANT SELECT, UPDATE ON push_state TO <DB_USER>;
+GRANT SELECT, INSERT ON push_sent TO <DB_USER>;
+GRANT SELECT, INSERT, DELETE ON push_tickets TO <DB_USER>;
+```
+
+The process also needs outbound HTTPS to Expo's push API at `https://exp.host/--/api/v2/push/send` and `https://exp.host/--/api/v2/push/getReceipts`. Set `CATSTREAM_EXPO_ACCESS_TOKEN` when the Expo project uses enhanced push security. Tickets that come back `DeviceNotRegistered`, and receipts with that error, disable the token. Receipts are checked after `CATSTREAM_PUSH_RECEIPT_DELAY_SECONDS` (default 900).
+
+`POST /api/push/tokens` with `{ "token", "platform" }` inserts or updates a token. `platform` is `ios` or `android`. The token must look like `ExponentPushToken[...]` or `ExpoPushToken[...]`. `DELETE /api/push/tokens/{token}` removes it. Both routes use the same authentication as the rest of `/api`. Native clients send `cf-access-token` or `Cf-Access-Jwt-Assertion`. An Entra bearer token is required when that mode is on. There is no anonymous push route.
+
+The deploy job rewrites `/etc/catstream-api/env` and does not set these variables. Keep them in a systemd drop-in so the next deploy leaves them in place.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `CATSTREAM_MIGRATE` | `false` | Apply `002_push.sql` on startup. |
+| `CatStream__Migrate` | same | ASP.NET alias. |
+| `CATSTREAM_PUSH_ENABLED` | `false` | Poll events and send Expo notifications. |
+| `CatStream__PushEnabled` | same | ASP.NET alias. |
+| `CATSTREAM_PUSH_ACTIVITIES` | `eating` | Comma-separated `eating` and/or `drinking`. |
+| `CatStream__PushActivities` | same | ASP.NET alias. |
+| `CATSTREAM_PUSH_CAMERAS` | empty (all cameras) | Comma-separated camera ids. |
+| `CatStream__PushCameras` | same | ASP.NET alias. |
+| `CATSTREAM_PUSH_MIN_INTERVAL_SECONDS` | `900` | Minimum gap between notifications for one cat. `0` disables the gap. |
+| `CatStream__PushMinIntervalSeconds` | same | ASP.NET alias. |
+| `CATSTREAM_PUSH_POLL_SECONDS` | `15` | How often the sender looks for new rows. |
+| `CatStream__PushPollSeconds` | same | ASP.NET alias. |
+| `CATSTREAM_PUSH_RECEIPT_DELAY_SECONDS` | `900` | How long to wait before asking Expo for receipts. |
+| `CatStream__PushReceiptDelaySeconds` | same | ASP.NET alias. |
+| `CATSTREAM_EXPO_ACCESS_TOKEN` | unset | Optional Expo access token. Sent as `Authorization: Bearer`. |
+| `CatStream__ExpoAccessToken` | same | ASP.NET alias. |
+
 ## Schema
 
 This service does not create or alter tables. Integration tests create a disposable copy from `tests/CatStream.Api.Tests/Fixtures/001_init.sql`.
