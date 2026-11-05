@@ -80,9 +80,18 @@ jobs:
       - name: Write environment file
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          CATSTREAM_EXPO_ACCESS_TOKEN: ${{ secrets.CATSTREAM_EXPO_ACCESS_TOKEN }}
           CATSTREAM_MEDIAMTX_BASE_URL: ${{ vars.CATSTREAM_MEDIAMTX_BASE_URL }}
           CATSTREAM_CAMERA_IDS: ${{ vars.CATSTREAM_CAMERA_IDS }}
+          CATSTREAM_CAMERA_KINDS: ${{ vars.CATSTREAM_CAMERA_KINDS }}
           CATSTREAM_WEB_ROOT: ${{ vars.CATSTREAM_WEB_ROOT }}
+          CATSTREAM_MIGRATE: ${{ vars.CATSTREAM_MIGRATE }}
+          CATSTREAM_PUSH_ENABLED: ${{ vars.CATSTREAM_PUSH_ENABLED }}
+          CATSTREAM_PUSH_ACTIVITIES: ${{ vars.CATSTREAM_PUSH_ACTIVITIES }}
+          CATSTREAM_PUSH_CAMERAS: ${{ vars.CATSTREAM_PUSH_CAMERAS }}
+          CATSTREAM_PUSH_MIN_INTERVAL_SECONDS: ${{ vars.CATSTREAM_PUSH_MIN_INTERVAL_SECONDS }}
+          CATSTREAM_PUSH_POLL_SECONDS: ${{ vars.CATSTREAM_PUSH_POLL_SECONDS }}
+          CATSTREAM_PUSH_RECEIPT_DELAY_SECONDS: ${{ vars.CATSTREAM_PUSH_RECEIPT_DELAY_SECONDS }}
           CATSTREAM_CORS_ORIGINS: ${{ vars.CATSTREAM_CORS_ORIGINS }}
           CATSTREAM_CF_ACCESS_TEAM: ${{ vars.CATSTREAM_CF_ACCESS_TEAM }}
           CATSTREAM_CF_ACCESS_AUD: ${{ vars.CATSTREAM_CF_ACCESS_AUD }}
@@ -132,8 +141,35 @@ jobs:
             if ! is_blank "${CATSTREAM_CAMERA_IDS:-}"; then
               append_env CATSTREAM_CAMERA_IDS "${CATSTREAM_CAMERA_IDS}"
             fi
+            if ! is_blank "${CATSTREAM_CAMERA_KINDS:-}"; then
+              append_env CATSTREAM_CAMERA_KINDS "${CATSTREAM_CAMERA_KINDS}"
+            fi
             if ! is_blank "${CATSTREAM_WEB_ROOT:-}"; then
               append_env CATSTREAM_WEB_ROOT "${CATSTREAM_WEB_ROOT}"
+            fi
+            if ! is_blank "${CATSTREAM_MIGRATE:-}"; then
+              append_env CATSTREAM_MIGRATE "${CATSTREAM_MIGRATE}"
+            fi
+            if ! is_blank "${CATSTREAM_PUSH_ENABLED:-}"; then
+              append_env CATSTREAM_PUSH_ENABLED "${CATSTREAM_PUSH_ENABLED}"
+            fi
+            if ! is_blank "${CATSTREAM_PUSH_ACTIVITIES:-}"; then
+              append_env CATSTREAM_PUSH_ACTIVITIES "${CATSTREAM_PUSH_ACTIVITIES}"
+            fi
+            if ! is_blank "${CATSTREAM_PUSH_CAMERAS:-}"; then
+              append_env CATSTREAM_PUSH_CAMERAS "${CATSTREAM_PUSH_CAMERAS}"
+            fi
+            if ! is_blank "${CATSTREAM_PUSH_MIN_INTERVAL_SECONDS:-}"; then
+              append_env CATSTREAM_PUSH_MIN_INTERVAL_SECONDS "${CATSTREAM_PUSH_MIN_INTERVAL_SECONDS}"
+            fi
+            if ! is_blank "${CATSTREAM_PUSH_POLL_SECONDS:-}"; then
+              append_env CATSTREAM_PUSH_POLL_SECONDS "${CATSTREAM_PUSH_POLL_SECONDS}"
+            fi
+            if ! is_blank "${CATSTREAM_PUSH_RECEIPT_DELAY_SECONDS:-}"; then
+              append_env CATSTREAM_PUSH_RECEIPT_DELAY_SECONDS "${CATSTREAM_PUSH_RECEIPT_DELAY_SECONDS}"
+            fi
+            if ! is_blank "${CATSTREAM_EXPO_ACCESS_TOKEN:-}"; then
+              append_env CATSTREAM_EXPO_ACCESS_TOKEN "${CATSTREAM_EXPO_ACCESS_TOKEN}"
             fi
             if ! is_blank "${CATSTREAM_CORS_ORIGINS:-}"; then
               append_env CATSTREAM_CORS_ORIGINS "${CATSTREAM_CORS_ORIGINS}"
