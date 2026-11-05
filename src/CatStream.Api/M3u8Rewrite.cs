@@ -4,7 +4,7 @@ namespace CatStream.Api;
 
 public static partial class M3u8Rewrite
 {
-    public static string Rewrite(string playlist, string cameraId, string mediaMtxBaseUrl)
+    public static string Rewrite(string playlist, string cameraId, string mediaMtxBaseUrl, string? sessionId = null)
     {
         var normalized = playlist.Replace("\r\n", "\n", StringComparison.Ordinal);
         var trailingNewline = normalized.EndsWith('\n');
@@ -21,13 +21,13 @@ public static partial class M3u8Rewrite
             {
                 lines[i] = UriAttribute().Replace(line, match =>
                 {
-                    var rewritten = ToProxyRelative(match.Groups[1].Value, cameraId, mediaMtxBaseUrl);
+                    var rewritten = ApplySession(ToProxyRelative(match.Groups[1].Value, cameraId, mediaMtxBaseUrl), sessionId);
                     return "URI=\"" + rewritten + "\"";
                 });
                 continue;
             }
 
-            lines[i] = ToProxyRelative(line.Trim(), cameraId, mediaMtxBaseUrl);
+            lines[i] = ApplySession(ToProxyRelative(line.Trim(), cameraId, mediaMtxBaseUrl), sessionId);
         }
 
         var rewrittenPlaylist = string.Join('\n', lines);
@@ -83,6 +83,73 @@ public static partial class M3u8Rewrite
         }
 
         return SafeFileName(path) + query;
+    }
+
+    private static string ApplySession(string value, string? sessionId)
+    {
+        if (string.IsNullOrEmpty(sessionId) || value.Length == 0 || value.StartsWith('#'))
+        {
+            return value;
+        }
+
+        if (!IsSafeSession(sessionId) || QueryHasKey(value, "session"))
+        {
+            return value;
+        }
+
+        var hash = value.IndexOf('#');
+        var withoutHash = hash >= 0 ? value[..hash] : value;
+        var fragment = hash >= 0 ? value[hash..] : "";
+        var joiner = withoutHash.Contains('?') ? "&" : "?";
+        return withoutHash + joiner + "session=" + Uri.EscapeDataString(sessionId) + fragment;
+    }
+
+    private static bool QueryHasKey(string value, string key)
+    {
+        var queryIndex = value.IndexOf('?');
+        if (queryIndex < 0 || queryIndex == value.Length - 1)
+        {
+            return false;
+        }
+
+        var query = value[(queryIndex + 1)..];
+        var hash = query.IndexOf('#');
+        if (hash >= 0)
+        {
+            query = query[..hash];
+        }
+
+        foreach (var pair in query.Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var eq = pair.IndexOf('=');
+            var name = Uri.UnescapeDataString(eq < 0 ? pair : pair[..eq]);
+            if (name.Equals(key, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsSafeSession(string value)
+    {
+        if (value.Length is 0 or > 128)
+        {
+            return false;
+        }
+
+        foreach (var c in value)
+        {
+            if (char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.')
+            {
+                continue;
+            }
+
+            return false;
+        }
+
+        return true;
     }
 
     private static bool PathBelongsToCamera(string path, string cameraId)

@@ -1,9 +1,12 @@
+using System.Net;
 using System.Net.Http.Headers;
 
 namespace CatStream.Api;
 
 public sealed class VideoProxy
 {
+    private const int MaxRedirects = 4;
+
     private readonly HttpClient _http;
     private readonly CatStreamSettings _settings;
     private readonly ILogger<VideoProxy> _logger;
@@ -26,57 +29,141 @@ public sealed class VideoProxy
             return;
         }
 
-        if (!ProxyPath.TryCreateUpstream(_settings.MediaMtxBaseUrl, cameraId, relative, out var upstream))
+        if (!ProxyPath.TryCreateUpstream(_settings.MediaMtxBaseUrl, cameraId, relative, context.Request.QueryString.Value, out var upstream))
         {
             context.Response.StatusCode = StatusCodes.Status400BadRequest;
             await context.Response.WriteAsJsonAsync(new { error = "invalid path" }, cancellationToken);
             return;
         }
 
-        using var request = new HttpRequestMessage(HttpMethod.Get, upstream);
-        HttpResponseMessage response;
+        var cookies = new HlsCookies();
+        cookies.ReadRequest(context.Request.Headers.Cookie.ToString());
+
+        HttpResponseMessage? response = null;
         try
         {
-            response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-        }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
-        {
-            _logger.LogWarning(ex, "media upstream request failed for {CameraId}", cameraId);
-            context.Response.StatusCode = StatusCodes.Status502BadGateway;
-            await context.Response.WriteAsJsonAsync(new { error = "upstream unavailable" }, cancellationToken);
-            return;
-        }
-
-        using (response)
-        {
-            context.Response.StatusCode = (int)response.StatusCode;
-            CopyContentType(response.Content.Headers.ContentType, context.Response);
-            if (response.Headers.CacheControl is { } cacheControl)
+            for (var redirect = 0; ; redirect++)
             {
-                context.Response.Headers.CacheControl = cacheControl.ToString();
-            }
+                response?.Dispose();
+                response = null;
 
-            if (IsPlaylist(relative, response.Content.Headers.ContentType?.MediaType) && response.IsSuccessStatusCode)
-            {
-                var playlist = await response.Content.ReadAsStringAsync(cancellationToken);
-                var rewritten = M3u8Rewrite.Rewrite(playlist, cameraId, _settings.MediaMtxBaseUrl);
-                if (string.IsNullOrEmpty(context.Response.ContentType))
+                using var request = new HttpRequestMessage(HttpMethod.Get, upstream);
+                var cookieHeader = cookies.ToCookieHeader();
+                if (cookieHeader is not null)
                 {
-                    context.Response.ContentType = "application/vnd.apple.mpegurl";
+                    request.Headers.TryAddWithoutValidation("Cookie", cookieHeader);
                 }
 
-                await context.Response.WriteAsync(rewritten, cancellationToken);
+                try
+                {
+                    response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+                }
+                catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+                {
+                    _logger.LogWarning(ex, "media upstream request failed for {CameraId}", cameraId);
+                    context.Response.StatusCode = StatusCodes.Status502BadGateway;
+                    await context.Response.WriteAsJsonAsync(new { error = "upstream unavailable" }, cancellationToken);
+                    return;
+                }
+
+                if (!IsRedirect(response.StatusCode))
+                {
+                    break;
+                }
+
+                var location = RawLocation(response);
+                if (redirect >= MaxRedirects || location is null || !ProxyPath.TryFollowUpstream(_settings.MediaMtxBaseUrl, cameraId, upstream, location, out var next))
+                {
+                    _logger.LogWarning("media upstream redirect rejected for {CameraId}", cameraId);
+                    context.Response.StatusCode = StatusCodes.Status502BadGateway;
+                    await context.Response.WriteAsJsonAsync(new { error = "upstream redirect" }, cancellationToken);
+                    return;
+                }
+
+                cookies.ReadSetCookies(response);
+                upstream = next;
+            }
+
+            if (response is null)
+            {
+                context.Response.StatusCode = StatusCodes.Status502BadGateway;
+                await context.Response.WriteAsJsonAsync(new { error = "upstream unavailable" }, cancellationToken);
                 return;
             }
 
-            context.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpResponseBodyFeature>()?.DisableBuffering();
-            if (response.Content.Headers.ContentLength is long length)
+            await WriteAsync(response, cookies, cameraId, relative, context, cancellationToken);
+        }
+        finally
+        {
+            response?.Dispose();
+        }
+    }
+
+    private async Task WriteAsync(
+        HttpResponseMessage response,
+        HlsCookies cookies,
+        string cameraId,
+        string relative,
+        HttpContext context,
+        CancellationToken cancellationToken)
+    {
+        cookies.ReadSetCookies(response);
+        context.Response.StatusCode = (int)response.StatusCode;
+        CopyContentType(response.Content.Headers.ContentType, context.Response);
+        if (response.Headers.CacheControl is { } cacheControl)
+        {
+            context.Response.Headers.CacheControl = cacheControl.ToString();
+        }
+
+        foreach (var setCookie in HlsCookies.RewriteForClient(response, cameraId))
+        {
+            context.Response.Headers.Append("Set-Cookie", setCookie);
+        }
+
+        if (IsPlaylist(relative, response.Content.Headers.ContentType?.MediaType) && response.IsSuccessStatusCode)
+        {
+            var playlist = await response.Content.ReadAsStringAsync(cancellationToken);
+            var rewritten = M3u8Rewrite.Rewrite(playlist, cameraId, _settings.MediaMtxBaseUrl, cookies.Session);
+            if (string.IsNullOrEmpty(context.Response.ContentType))
             {
-                context.Response.ContentLength = length;
+                context.Response.ContentType = "application/vnd.apple.mpegurl";
             }
 
-            await response.Content.CopyToAsync(context.Response.Body, cancellationToken);
+            await context.Response.WriteAsync(rewritten, cancellationToken);
+            return;
         }
+
+        context.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpResponseBodyFeature>()?.DisableBuffering();
+        if (response.Content.Headers.ContentLength is long length)
+        {
+            context.Response.ContentLength = length;
+        }
+
+        await response.Content.CopyToAsync(context.Response.Body, cancellationToken);
+    }
+
+    private static string? RawLocation(HttpResponseMessage response)
+    {
+        if (!response.Headers.TryGetValues("Location", out var values))
+        {
+            return null;
+        }
+
+        foreach (var value in values)
+        {
+            if (!string.IsNullOrWhiteSpace(value))
+            {
+                return value.Trim();
+            }
+        }
+
+        return null;
+    }
+
+    private static bool IsRedirect(HttpStatusCode status)
+    {
+        var code = (int)status;
+        return code is 301 or 302 or 303 or 307 or 308;
     }
 
     private static void CopyContentType(MediaTypeHeaderValue? contentType, HttpResponse response)
