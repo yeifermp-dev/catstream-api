@@ -114,16 +114,25 @@ Set the database URL with an interactive prompt. Do not put the value on the com
 
 ```bash
 gh secret set DATABASE_URL -R yeifermp-dev/catstream-api
+gh secret set CATSTREAM_EXPO_ACCESS_TOKEN -R yeifermp-dev/catstream-api
 ```
 
-`DATABASE_URL` is a `postgres://` URL or an Npgsql connection string. The deploy job stops if the secret is missing, and it does not print the value.
+`DATABASE_URL` is a `postgres://` URL or an Npgsql connection string. The deploy job stops if that secret is missing. `CATSTREAM_EXPO_ACCESS_TOKEN` is optional. The deploy job does not print either value.
 
 Optional repository variables. Each command prompts for the value. Set one only when you need it:
 
 ```bash
 gh variable set CATSTREAM_MEDIAMTX_BASE_URL -R yeifermp-dev/catstream-api
 gh variable set CATSTREAM_CAMERA_IDS -R yeifermp-dev/catstream-api
+gh variable set CATSTREAM_CAMERA_KINDS -R yeifermp-dev/catstream-api
 gh variable set CATSTREAM_WEB_ROOT -R yeifermp-dev/catstream-api
+gh variable set CATSTREAM_MIGRATE -R yeifermp-dev/catstream-api
+gh variable set CATSTREAM_PUSH_ENABLED -R yeifermp-dev/catstream-api
+gh variable set CATSTREAM_PUSH_ACTIVITIES -R yeifermp-dev/catstream-api
+gh variable set CATSTREAM_PUSH_CAMERAS -R yeifermp-dev/catstream-api
+gh variable set CATSTREAM_PUSH_MIN_INTERVAL_SECONDS -R yeifermp-dev/catstream-api
+gh variable set CATSTREAM_PUSH_POLL_SECONDS -R yeifermp-dev/catstream-api
+gh variable set CATSTREAM_PUSH_RECEIPT_DELAY_SECONDS -R yeifermp-dev/catstream-api
 gh variable set CATSTREAM_CORS_ORIGINS -R yeifermp-dev/catstream-api
 gh variable set CATSTREAM_CF_ACCESS_TEAM -R yeifermp-dev/catstream-api
 gh variable set CATSTREAM_CF_ACCESS_AUD -R yeifermp-dev/catstream-api
@@ -133,12 +142,21 @@ gh variable set CATSTREAM_CF_ACCESS_AUD -R yeifermp-dev/catstream-api
 | --- | --- |
 | `CATSTREAM_MEDIAMTX_BASE_URL` | `http://localhost:8888` |
 | `CATSTREAM_CAMERA_IDS` | omitted; the API keeps `cam1,cam2` |
+| `CATSTREAM_CAMERA_KINDS` | omitted; kind comes from role, then location |
 | `CATSTREAM_WEB_ROOT` | omitted; the mobile web export is not served |
+| `CATSTREAM_MIGRATE` | omitted; startup does not apply migrations |
+| `CATSTREAM_PUSH_ENABLED` | omitted; push sending stays off |
+| `CATSTREAM_PUSH_ACTIVITIES` | omitted; `eating` |
+| `CATSTREAM_PUSH_CAMERAS` | omitted; every camera |
+| `CATSTREAM_PUSH_MIN_INTERVAL_SECONDS` | omitted; `900` |
+| `CATSTREAM_PUSH_POLL_SECONDS` | omitted; `15` |
+| `CATSTREAM_PUSH_RECEIPT_DELAY_SECONDS` | omitted; `900` |
+| `CATSTREAM_EXPO_ACCESS_TOKEN` | omitted; no Expo access token |
 | `CATSTREAM_CORS_ORIGINS` | omitted; no browser origins |
 | `CATSTREAM_CF_ACCESS_TEAM` | omitted; the Cloudflare Access JWT check stays off |
 | `CATSTREAM_CF_ACCESS_AUD` | omitted |
 
-Set `CATSTREAM_CF_ACCESS_TEAM` and `CATSTREAM_CF_ACCESS_AUD` together. `CATSTREAM_CAMERA_IDS` and `CATSTREAM_WEB_ROOT` are written only when non-blank. `CATSTREAM_WEB_ROOT` is the directory of the published mobile web export. Every deploy writes `ASPNETCORE_URLS=http://127.0.0.1:5080`.
+Set `CATSTREAM_CF_ACCESS_TEAM` and `CATSTREAM_CF_ACCESS_AUD` together. Each optional value is written only when non-blank. `CATSTREAM_MEDIAMTX_BASE_URL` is the exception: a blank variable still writes `http://localhost:8888`. `CATSTREAM_WEB_ROOT` is the directory of the published mobile web export. `CATSTREAM_EXPO_ACCESS_TOKEN` is a repository secret and is not printed. Every deploy writes `ASPNETCORE_URLS=http://127.0.0.1:5080`.
 
 ### Status and logs
 
