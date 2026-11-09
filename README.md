@@ -199,6 +199,9 @@ JSON, camelCase.
 - `GET /api/events?limit=50&before=<ISO-8601>&cameraId=<id>` (`limit` defaults to 50, maximum 200). Events are sorted by `startedAt` descending. `before` is exclusive: a row is included only when `startedAt` is strictly earlier than that timestamp.
 - `GET /api/stats/daily?date=YYYY-MM-DD&tz=<IANA>`
 - `GET /api/video/{cameraId}/{path}` proxies MediaMTX HLS playlists and segments
+- `GET /api/push/web/vapid-public-key`
+- `POST /api/push/web/subscriptions`
+- `DELETE /api/push/web/subscriptions`
 
 Camera `name` comes from `cameras.name`. `kind` is `food`, `water`, or `room`. A `cameras.role` value of one of those words wins. Otherwise the earliest of those words in `cameras.location` wins. A location with none of them returns `kind: null`. `CATSTREAM_CAMERA_KINDS` overrides both, as comma-separated `id=kind` entries (`food`, `water`, or `room`). Kinds are not chosen from the camera id. `status` is `online` when `camera_status.connected` is true and `updated_at` is within `CATSTREAM_STATUS_MAX_AGE_SECONDS` (default 30). A false `connected` flag or an older heartbeat is `offline`. No status row is `unknown`. `lastSeenAt` is `camera_status.updated_at`. `CATSTREAM_CAMERA_IDS` limits which cameras are listed and which HLS paths are proxied.
 
@@ -216,7 +219,7 @@ The mobile app registers an Expo push token with this API. Delivery is off until
 
 By default only `eating` events are sent, for every camera. A `present` row is not notified. `CATSTREAM_PUSH_ACTIVITIES` can be `eating`, `drinking`, or both. `CATSTREAM_PUSH_CAMERAS` limits the camera ids. Each event id is sent at most once. The same cat is not notified again until `CATSTREAM_PUSH_MIN_INTERVAL_SECONDS` has passed (default 900). The text is `<cat> is <activity>`, for example an eating row becomes `<cat> is eating`. The data payload is `{ "eventId", "cameraId" }`.
 
-Tokens are stored in API-owned tables from `src/CatStream.Api/Migrations/002_push.sql`. That file does not change the vision worker schema. Apply it once before enabling push:
+Tokens and Web Push subscriptions are stored in API-owned tables from `src/CatStream.Api/Migrations/002_push.sql` and `src/CatStream.Api/Migrations/004_web_push.sql`. Those files do not change the vision worker schema, and `004_web_push.sql` does not depend on any other migration. Apply them once before enabling push:
 
 ```bash
 DATABASE_URL='postgres://<DB_USER>:<DB_PASSWORD>@127.0.0.1:5432/<DB_NAME>' /opt/catstream-api/CatStream.Api migrate
@@ -229,6 +232,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON push_tokens TO <DB_USER>;
 GRANT SELECT, UPDATE ON push_state TO <DB_USER>;
 GRANT SELECT, INSERT ON push_sent TO <DB_USER>;
 GRANT SELECT, INSERT, DELETE ON push_tickets TO <DB_USER>;
+GRANT SELECT, INSERT, UPDATE, DELETE ON web_push_subscriptions TO <DB_USER>;
+GRANT USAGE, SELECT ON SEQUENCE web_push_subscriptions_id_seq TO <DB_USER>;
 ```
 
 The process also needs outbound HTTPS to Expo's push API at `https://exp.host/--/api/v2/push/send` and `https://exp.host/--/api/v2/push/getReceipts`. Set `CATSTREAM_EXPO_ACCESS_TOKEN` when the Expo project uses enhanced push security. Tickets that come back `DeviceNotRegistered`, and receipts with that error, disable the token. Receipts are checked after `CATSTREAM_PUSH_RECEIPT_DELAY_SECONDS` (default 900).
@@ -239,7 +244,7 @@ The deploy job rewrites `/etc/catstream-api/env` and does not set these variable
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `CATSTREAM_MIGRATE` | `false` | Apply `002_push.sql` on startup. |
+| `CATSTREAM_MIGRATE` | `false` | Apply `002_push.sql` and `004_web_push.sql` on startup. |
 | `CatStream__Migrate` | same | ASP.NET alias. |
 | `CATSTREAM_PUSH_ENABLED` | `false` | Poll events and send Expo notifications. |
 | `CatStream__PushEnabled` | same | ASP.NET alias. |
@@ -255,6 +260,70 @@ The deploy job rewrites `/etc/catstream-api/env` and does not set these variable
 | `CatStream__PushReceiptDelaySeconds` | same | ASP.NET alias. |
 | `CATSTREAM_EXPO_ACCESS_TOKEN` | unset | Optional Expo access token. Sent as `Authorization: Bearer`. |
 | `CatStream__ExpoAccessToken` | same | ASP.NET alias. |
+
+## Web Push
+
+Web Push (VAPID) is off until `CATSTREAM_WEBPUSH_ENABLED=true`. It uses the same poll, cursor, activity filter, camera filter, and per-cat minimum interval as native push. `present` is never sent. The sender runs when native push is enabled, when Web Push is enabled, or when both are enabled. A row is recorded in `push_sent` after a delivery attempt, so the two channels share one interval.
+
+The notification JSON is `{ "title": "CatStream", "body": "<cat> is <activity>", "url": "/events", "eventId": "<event uuid>", "tag": "event-<event uuid>" }`. `title` and `body` match the Expo message. `eventId` is the event uuid string. The Web Push `Topic` header is that uuid without hyphens. TTL is 3600 seconds. Urgency is `normal`. The body is encrypted with RFC 8291 `aes128gcm` and signed with RFC 8292 VAPID (`ClosureOSS.WebPush`).
+
+`GET /api/push/web/vapid-public-key` returns `{ "publicKey": "<base64url>" }` when Web Push is enabled. When it is disabled, the same route returns HTTP 404 and `{ "enabled": false }`. `POST` and `DELETE` use that same 404 while the feature is off.
+
+`POST /api/push/web/subscriptions` accepts `PushSubscription.toJSON()`: `{ "endpoint", "keys": { "p256dh", "auth" } }`. `endpoint` must be an absolute `https` URL with no user info. `p256dh` is a base64url uncompressed P-256 point. `auth` is a base64url 16-byte secret. The row is stored for the caller. A new endpoint returns 201. The same caller updating that endpoint returns 200 and clears `failure_count`. Another caller's endpoint returns 409 `{ "error": "endpoint is already registered" }`.
+
+`DELETE /api/push/web/subscriptions` with `{ "endpoint" }` returns 204 when that caller's row is removed, and 204 when the endpoint is already gone. An endpoint owned by someone else returns 404 `{ "error": "not_found" }` and stays in place.
+
+Both writes use the same `/api` authentication as the rest of the API. The stored `user_key` is the caller identity, used only to scope subscribe and unsubscribe. Delivery stays a broadcast, as with `push_tokens`, which has no per-user column. When the request principal is authenticated, the key is the Entra `oid` claim, or `sub` when `oid` is absent. Otherwise the key is the Access JWT `sub` claim, or `email` when `sub` is absent. The value is read from `Cf-Access-Jwt-Assertion`, or from `cf-access-token` when that is the only header. The `CF_Authorization` cookie is ignored. A missing identity returns 401. The key, the endpoint, and the key material are not written to logs.
+
+A push service response of 404 or 410 deletes that subscription. Any other send error increments `failure_count` and logs the subscription id and status code. A successful send sets `last_success_at` and clears `failure_count`.
+
+Startup fails with a message that names the missing or invalid setting when Web Push is enabled and the public key, private key, or subject is missing or does not form a P-256 pair. Disabled Web Push ignores those settings. The private key is never logged and is not part of this repository.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `CATSTREAM_WEBPUSH_ENABLED` | `false` | Accept subscriptions and send Web Push from the shared poll. |
+| `CatStream__WebPushEnabled` | same | ASP.NET alias. |
+| `CATSTREAM_VAPID_PUBLIC_KEY` | unset | Base64url uncompressed P-256 public key. Returned by the public-key route. |
+| `CatStream__VapidPublicKey` | same | ASP.NET alias. |
+| `CATSTREAM_VAPID_PRIVATE_KEY` | unset | Base64url 32-byte private scalar, or a PEM EC private key. Ignored when the file below is set. |
+| `CatStream__VapidPrivateKey` | same | ASP.NET alias. |
+| `CATSTREAM_VAPID_PRIVATE_KEY_FILE` | unset | Preferred private-key source. PEM or a one-line base64url scalar. Mode `0600`, owned by the service account. |
+| `CatStream__VapidPrivateKeyFile` | same | ASP.NET alias. |
+| `CATSTREAM_VAPID_SUBJECT` | unset | `mailto:<ADMIN_EMAIL>` or an absolute http(s) URL. Sent as the VAPID `sub` claim. |
+| `CatStream__VapidSubject` | same | ASP.NET alias. |
+
+Generate a key pair and keep the private value in a mode `0600` file:
+
+```bash
+npx web-push generate-vapid-keys --json
+umask 077
+install -m 600 /dev/null /etc/catstream-api/vapid-private.pem
+# Write the privateKey value into that file, then:
+chmod 600 /etc/catstream-api/vapid-private.pem
+```
+
+An OpenSSL P-256 private key is accepted in the same file. This prints only the matching public key:
+
+```bash
+umask 077
+openssl ecparam -name prime256v1 -genkey -noout -out /etc/catstream-api/vapid-private.pem
+chmod 600 /etc/catstream-api/vapid-private.pem
+openssl ec -in /etc/catstream-api/vapid-private.pem -pubout -conv_form uncompressed -outform DER \
+  | tail -c 65 | openssl base64 -A | tr '+/' '-_' | tr -d '='
+```
+
+`0400` is also accepted. Group or world permissions are rejected. A relative path is resolved from the process working directory; an absolute path is clearer. The deploy job rewrites `/etc/catstream-api/env` and does not set these variables, so a systemd drop-in keeps them across deploys:
+
+```ini
+# /etc/systemd/system/catstream-api.service.d/web-push.conf
+[Service]
+Environment=CATSTREAM_WEBPUSH_ENABLED=true
+Environment=CATSTREAM_VAPID_PUBLIC_KEY=<VAPID_PUBLIC_KEY>
+Environment=CATSTREAM_VAPID_PRIVATE_KEY_FILE=/etc/catstream-api/vapid-private.pem
+Environment=CATSTREAM_VAPID_SUBJECT=mailto:<ADMIN_EMAIL>
+```
+
+Web Push delivery is outbound HTTPS from this process to the endpoint stored on each subscription. Push services do not call this API. The routes stay under `/api` and use the existing Entra and Cloudflare Access checks. Access does not need a bypass, a service token, or an inbound allow rule for push delivery. In the default edge-only setup, Access still forwards `Cf-Access-Jwt-Assertion`, and this process reads the identity claim from that header. When `CATSTREAM_CF_ACCESS_TEAM` and `CATSTREAM_CF_ACCESS_AUD` are set, the existing middleware validates the token before the claim is used. The host needs outbound HTTPS to each subscription's push-service origin, in addition to the Expo push API when native push is on.
 
 ## Schema
 

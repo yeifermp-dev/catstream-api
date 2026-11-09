@@ -8,9 +8,11 @@
 
   <ItemGroup>
     <EmbeddedResource Include="Migrations\002_push.sql" />
+    <EmbeddedResource Include="Migrations\004_web_push.sql" />
   </ItemGroup>
 
   <ItemGroup>
+    <PackageReference Include="ClosureOSS.WebPush" Version="2.5.7" />
     <PackageReference Include="Dapper" Version="2.1.89" />
     <PackageReference Include="Microsoft.Identity.Web" Version="4.17.0" />
     <PackageReference Include="Npgsql" Version="10.0.3" />

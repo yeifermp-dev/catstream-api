@@ -50,7 +50,7 @@ public sealed class PostgresFixture : IAsyncLifetime
         await connection.OpenAsync();
         await connection.ExecuteAsync(
             """
-            TRUNCATE push_tickets, push_sent, push_tokens;
+            TRUNCATE push_tickets, push_sent, push_tokens, web_push_subscriptions;
             UPDATE push_state SET initialized = false, cursor_at = NULL, cursor_id = NULL WHERE id = 1;
             TRUNCATE events, camera_status, cameras;
             """);
