@@ -61,7 +61,7 @@ Values wrapped as `<PLACEHOLDER>` in `src/CatStream.Api/appsettings.json` are ig
 | `CatStream__CloudflareAccessTeam` | same | ASP.NET alias. |
 | `CATSTREAM_CF_ACCESS_AUD` | unset | Cloudflare Access application AUD tag. |
 | `CatStream__CloudflareAccessAud` | same | ASP.NET alias. |
-| `CATSTREAM_SNAPSHOT_DIR` | `/opt/catstream-vision-worker/data/snapshots` | Directory of event JPEGs written by the vision worker. |
+| `CATSTREAM_SNAPSHOT_DIR` | `/var/lib/catstream/snapshots` | Directory of event JPEGs written by the vision worker. Outside the install directories. |
 | `CatStream__SnapshotDir` | same | ASP.NET alias, lower priority than `CATSTREAM_SNAPSHOT_DIR`. |
 | `CATSTREAM_LABELS_PATH` | unset | Path to the model's `labels.json`. Required for `GET /api/labels` and for checking a correction label. |
 | `CatStream__LabelsPath` | same | ASP.NET alias, lower priority than `CATSTREAM_LABELS_PATH`. |
@@ -224,24 +224,26 @@ MediaMTX v1.18 and later answers `index.m3u8` with `302 Location: /{camera}/inde
 
 `PUT /api/events/{id}/correction` accepts `{ "label": "<one of labels>" }` or `{ "status": "skip" }` or `{ "status": "unclear" }`. A label is stored with status `labeled`. `skip` and `unclear` store a null label. Sending both a label and a status is rejected. An unknown label is HTTP 400 `{ "error": "unknown label" }`. An unknown event is HTTP 404. The same event is updated in place. The response is the stored correction: `{ "label", "status", "updatedAt" }`. `skip` and `unclear` do not need the labels file. Checking a label does.
 
-`GET /api/events/{id}/snapshot` returns `image/jpeg` with `Cache-Control: private`. The stored path is relative to `CATSTREAM_SNAPSHOT_DIR` (default `/opt/catstream-vision-worker/data/snapshots`, the directory the worker writes). The file is served only when every path component stays inside that directory. `..`, an absolute path, and a symlink that resolves outside the directory are rejected with HTTP 400 `{ "error": "invalid snapshot" }`. A missing column, a blank path, a missing file, and a directory are HTTP 404. The body never includes the filesystem path.
+`GET /api/events/{id}/snapshot` returns `image/jpeg` with `Cache-Control: private`. `{id}` is the event uuid. The stored path is relative to `CATSTREAM_SNAPSHOT_DIR` (default `/var/lib/catstream/snapshots`, the directory the worker writes, outside the install directories). The file is served only when every path component stays inside that directory. `..`, an absolute path, and a symlink that resolves outside the directory are rejected with HTTP 400 `{ "error": "invalid snapshot" }`. A missing column, a blank path, a missing file, and a directory are HTTP 404. The body never includes the filesystem path.
 
-The API service user needs read permission on the snapshot files and read and execute permission on each directory from the snapshot root down. The worker creates directories as mode `0750` and files as mode `0640`, so the service user typically needs a shared group or an ACL. No write access is needed. If a directory or file denies access, the snapshot request returns HTTP 404, not HTTP 500. The process logs that failure once for the request, and the log line does not include the filesystem path.
+The API service user needs read (`r`) on the snapshot files and read and execute (`r-x`) on the directories under `/var/lib/catstream/snapshots`, plus execute (`x`) on `/var/lib/catstream`. The snapshot root is setgid mode `2750`, directories under it stay in the shared group, and files are mode `0640`. Membership in that shared group provides the access. No write access is needed, and no access to `/opt` paths is needed. If a directory or file denies access, the snapshot request returns HTTP 404, not HTTP 500. The process logs that failure once for the request, and the log line does not include the filesystem path.
 
 The deploy job rewrites `/etc/catstream-api/env` and does not set these variables. Keep them in a systemd drop-in:
 
 ```ini
 # /etc/systemd/system/catstream-api.service.d/corrections.conf
 [Service]
-Environment=CATSTREAM_SNAPSHOT_DIR=/opt/catstream-vision-worker/data/snapshots
+Environment=CATSTREAM_SNAPSHOT_DIR=/var/lib/catstream/snapshots
 Environment=CATSTREAM_LABELS_PATH=<LABELS_PATH>
 ```
 
 Reload systemd and restart the service after adding it. Omit `CATSTREAM_SNAPSHOT_DIR` to use the default above.
 
-Corrections are stored by `src/CatStream.Api/Migrations/003_event_corrections.sql`. The migrate command applies that file after `002_push.sql`. It is safe to run again. `event_id` references `events.id`. Deleting an event deletes its correction. The worker columns `snapshot_path`, `predicted_label`, and `snapshot_confidence` are not created here. When they are absent, event reads still succeed, `hasSnapshot` is false, and the snapshot route returns HTTP 404.
+Corrections are stored by `src/CatStream.Api/Migrations/003_event_corrections.sql`. The migrate command applies that file after `002_push.sql`. It is safe to run again. `events.id` is `uuid`, and `event_corrections.event_id` is that same `uuid`. `GET /api/events/{id}`, the snapshot route, and the correction route accept it. Deleting an event deletes its correction.
 
-The role that runs the migration owns `event_corrections`. The migration also applies the grants below when roles named `api_role` and `worker_role` already exist. For any other role name, run:
+The worker migration `003_event_snapshots.sql` adds `events.snapshot_path text` (relative to the snapshot directory), `events.predicted_label text`, and `events.snapshot_confidence real`. This service does not create those columns. When any of them is absent, event reads still succeed, `hasSnapshot` is false, and the snapshot route returns HTTP 404. The worker migration does not grant on `event_corrections`.
+
+The role that runs this migration owns `event_corrections`. The migration also applies the grants below when roles named `api_role` and `worker_role` already exist. For any other role name, run:
 
 ```sql
 GRANT SELECT, INSERT, UPDATE ON event_corrections TO <API_ROLE>;
@@ -309,7 +311,7 @@ That file is the vision worker migration `migrations/001_init.sql`, applied at w
 
 The worker stores eating and drinking sessions, and may store room-view `present` sessions. `confidence` is a number from 0 to 1, or null when the worker stored null. `endedAt` is JSON null when the worker stored null. This service does not migrate the worker database.
 
-The worker may add `events.snapshot_path` (a path relative to `CATSTREAM_SNAPSHOT_DIR`), `events.predicted_label`, and `events.snapshot_confidence`. This service reads those columns when they exist. `snapshot_path` is not part of the JSON. `event_corrections` is created by this service. See Event corrections.
+The worker migration `003_event_snapshots.sql` may add `events.snapshot_path text` (a path relative to `CATSTREAM_SNAPSHOT_DIR`), `events.predicted_label text`, and `events.snapshot_confidence real`. This service reads those columns when they exist. `snapshot_path` is not part of the JSON. `event_corrections` is created by this service. See Event corrections.
 
 ## Tests
 

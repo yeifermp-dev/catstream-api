@@ -12,7 +12,7 @@ public class SnapshotPathTests
     public void SnapshotDirectoryDefaultsToTheWorkerPath()
     {
         var settings = CatStreamSettings.Load(new ConfigurationBuilder().AddInMemoryCollection().Build());
-        Assert.Equal("/opt/catstream-vision-worker/data/snapshots", settings.SnapshotDir);
+        Assert.Equal("/var/lib/catstream/snapshots", settings.SnapshotDir);
         Assert.Null(settings.LabelsPath);
 
         var configured = CatStreamSettings.Load(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>

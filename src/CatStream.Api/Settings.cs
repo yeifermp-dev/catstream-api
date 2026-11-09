@@ -42,7 +42,7 @@ public sealed class CatStreamSettings
     public const string DefaultMediaMtxBaseUrl = "http://localhost:8888";
     public const string DefaultCameraIds = "cam1,cam2";
     public const int DefaultStatusMaxAgeSeconds = 30;
-    public const string DefaultSnapshotDir = "/opt/catstream-vision-worker/data/snapshots";
+    public const string DefaultSnapshotDir = "/var/lib/catstream/snapshots";
 
     public string? ConnectionString { get; init; }
     public string MediaMtxBaseUrl { get; init; } = DefaultMediaMtxBaseUrl;

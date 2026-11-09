@@ -1,5 +1,7 @@
 -- API-owned label corrections for vision events. Safe to run more than once.
--- event_id matches events.id (uuid in the worker schema).
+-- events.id is uuid. event_id uses that same type.
+-- The worker migration 003_event_snapshots.sql adds events.snapshot_path,
+-- events.predicted_label, and events.snapshot_confidence. It does not grant here.
 --
 -- Documented grants. Substitute the role names, or create api_role and worker_role
 -- before migrating so the statements below apply them:
