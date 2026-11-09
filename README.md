@@ -1,6 +1,6 @@
 # CatStream API
 
-Small read-only HTTP API for the pet-feeder camera monitor. It replaces the backend role of the legacy Flask hub. A separate vision worker writes PostgreSQL; this process only reads those tables and proxies HLS from MediaMTX. It is meant to run on an Ubuntu server, bound to localhost, with a Cloudflare Tunnel in front.
+Small HTTP API for the pet-feeder camera monitor. It replaces the backend role of the legacy Flask hub. A separate vision worker writes PostgreSQL. This process reads those tables, stores push tokens and label corrections, and proxies HLS from MediaMTX. It is meant to run on an Ubuntu server, bound to localhost, with a Cloudflare Tunnel in front.
 
 Stack: ASP.NET Core minimal APIs on the current .NET LTS (.NET 10).
 
@@ -61,6 +61,10 @@ Values wrapped as `<PLACEHOLDER>` in `src/CatStream.Api/appsettings.json` are ig
 | `CatStream__CloudflareAccessTeam` | same | ASP.NET alias. |
 | `CATSTREAM_CF_ACCESS_AUD` | unset | Cloudflare Access application AUD tag. |
 | `CatStream__CloudflareAccessAud` | same | ASP.NET alias. |
+| `CATSTREAM_SNAPSHOT_DIR` | `/opt/catstream-vision-worker/data/snapshots` | Directory of event JPEGs written by the vision worker. |
+| `CatStream__SnapshotDir` | same | ASP.NET alias, lower priority than `CATSTREAM_SNAPSHOT_DIR`. |
+| `CATSTREAM_LABELS_PATH` | unset | Path to the model's `labels.json`. Required for `GET /api/labels` and for checking a correction label. |
+| `CatStream__LabelsPath` | same | ASP.NET alias, lower priority than `CATSTREAM_LABELS_PATH`. |
 
 The listen port is **5080** on **127.0.0.1**. Startup refuses any other host. Logs are structured JSON on stdout.
 
@@ -197,18 +201,55 @@ JSON, camelCase.
 - `GET /health`
 - `GET /api/cameras`
 - `GET /api/events?limit=50&before=<ISO-8601>&cameraId=<id>` (`limit` defaults to 50, maximum 200). Events are sorted by `startedAt` descending. `before` is exclusive: a row is included only when `startedAt` is strictly earlier than that timestamp.
+- `GET /api/events/{id}` returns one event in the same shape as a list row.
+- `GET /api/labels` returns `{ "labels": [ ... ] }` in `labels.json` order.
+- `GET /api/events/{id}/snapshot` returns the event JPEG.
+- `PUT /api/events/{id}/correction` stores a label, or `skip` or `unclear`.
 - `GET /api/stats/daily?date=YYYY-MM-DD&tz=<IANA>`
 - `GET /api/video/{cameraId}/{path}` proxies MediaMTX HLS playlists and segments
 
 Camera `name` comes from `cameras.name`. `kind` is `food`, `water`, or `room`. A `cameras.role` value of one of those words wins. Otherwise the earliest of those words in `cameras.location` wins. A location with none of them returns `kind: null`. `CATSTREAM_CAMERA_KINDS` overrides both, as comma-separated `id=kind` entries (`food`, `water`, or `room`). Kinds are not chosen from the camera id. `status` is `online` when `camera_status.connected` is true and `updated_at` is within `CATSTREAM_STATUS_MAX_AGE_SECONDS` (default 30). A false `connected` flag or an older heartbeat is `offline`. No status row is `unknown`. `lastSeenAt` is `camera_status.updated_at`. `CATSTREAM_CAMERA_IDS` limits which cameras are listed and which HLS paths are proxied.
 
-`events.cat` and `events.activity` are returned as stored, including a room-view activity of `present`. `label` is the lowercase `<cat>_<activity>` form. `confidence` is a number from 0 to 1, or null. Daily eating and drinking counts group those columns for events whose `started_at` falls on the requested calendar date in the given IANA timezone. `present` rows are not included in either count, and a cat with only `present` rows is omitted.
+`events.cat` and `events.activity` are returned as stored, including a room-view activity of `present`. `label` is the lowercase `<cat>_<activity>` form. `confidence` is a number from 0 to 1, or null. Each event also includes `predictedLabel`, `snapshotConfidence`, `hasSnapshot`, and `correction`. `predictedLabel` and `snapshotConfidence` come from the worker columns `predicted_label` and `snapshot_confidence` when those columns exist, and are null otherwise. `hasSnapshot` is true when `snapshot_path` is present and not blank. The path itself is never returned. `correction` is `{ "label", "status", "updatedAt" }` or null. Daily eating and drinking counts group `cat` and `activity` for events whose `started_at` falls on the requested calendar date in the given IANA timezone. `present` rows are not included in either count, and a cat with only `present` rows is omitted. A correction does not change those counts.
 
 `/api` error responses use a small JSON body. Authentication failures return `{ "error": "unauthorized" }` for 401 and 403. An unknown `/api` path returns `{ "error": "not_found" }`. A malformed `/api` request returns `{ "error": "bad_request" }` when the handler does not already include a more specific reason. Validation failures keep that short reason in the same `error` field, for example `limit must be between 1 and 200`.
 
 `hlsUrl` is relative, for example `/api/video/cam1/index.m3u8`. Playlist references are rewritten so a browser or app that resolves a relative segment, a root-relative path, or an absolute MediaMTX URL, still requests it through this proxy. Query strings are kept in both directions.
 
 MediaMTX v1.18 and later answers `index.m3u8` with `302 Location: /{camera}/index.m3u8?cookieCheck=1` and `Set-Cookie: cookieCheck=1`. The follow-up sets `hlsSession` when that cookie is present, and otherwise puts `session` on playlist URIs. Variant playlists, `init.mp4`, and segments do not redirect; without `hlsSession` or `session` they are rejected. The proxy finishes that cookie check itself, so the browser receives the playlist. It forwards only the `cookieCheck` and `hlsSession` cookies, and any cookie it returns uses `Path=/api/video/{cameraId}/`. A `Location` from the origin is not sent to the client. No new setting controls this.
+
+## Event corrections
+
+`GET /api/labels` reads `CATSTREAM_LABELS_PATH`. The file is a JSON array of strings, in model order. An object with a `labels` array is accepted and keeps that array's order. The handler does not contain a built-in label list. When the variable is unset, the file is missing, or the JSON is not a label list, the response is HTTP 503 `{ "error": "labels are unavailable" }`. The response does not include the filesystem path.
+
+`PUT /api/events/{id}/correction` accepts `{ "label": "<one of labels>" }` or `{ "status": "skip" }` or `{ "status": "unclear" }`. A label is stored with status `labeled`. `skip` and `unclear` store a null label. Sending both a label and a status is rejected. An unknown label is HTTP 400 `{ "error": "unknown label" }`. An unknown event is HTTP 404. The same event is updated in place. The response is the stored correction: `{ "label", "status", "updatedAt" }`. `skip` and `unclear` do not need the labels file. Checking a label does.
+
+`GET /api/events/{id}/snapshot` returns `image/jpeg` with `Cache-Control: private`. The stored path is relative to `CATSTREAM_SNAPSHOT_DIR` (default `/opt/catstream-vision-worker/data/snapshots`, the directory the worker writes). The file is served only when every path component stays inside that directory. `..`, an absolute path, and a symlink that resolves outside the directory are rejected with HTTP 400 `{ "error": "invalid snapshot" }`. A missing column, a blank path, a missing file, and a directory are HTTP 404. The body never includes the filesystem path.
+
+The API service user needs read permission on the snapshot files and read and execute permission on each directory from the snapshot root down. The worker creates directories as mode `0750` and files as mode `0640`, so the service user typically needs a shared group or an ACL. No write access is needed. If a directory or file denies access, the snapshot request returns HTTP 404, not HTTP 500. The process logs that failure once for the request, and the log line does not include the filesystem path.
+
+The deploy job rewrites `/etc/catstream-api/env` and does not set these variables. Keep them in a systemd drop-in:
+
+```ini
+# /etc/systemd/system/catstream-api.service.d/corrections.conf
+[Service]
+Environment=CATSTREAM_SNAPSHOT_DIR=/opt/catstream-vision-worker/data/snapshots
+Environment=CATSTREAM_LABELS_PATH=<LABELS_PATH>
+```
+
+Reload systemd and restart the service after adding it. Omit `CATSTREAM_SNAPSHOT_DIR` to use the default above.
+
+Corrections are stored by `src/CatStream.Api/Migrations/003_event_corrections.sql`. The migrate command applies that file after `002_push.sql`. It is safe to run again. `event_id` references `events.id`. Deleting an event deletes its correction. The worker columns `snapshot_path`, `predicted_label`, and `snapshot_confidence` are not created here. When they are absent, event reads still succeed, `hasSnapshot` is false, and the snapshot route returns HTTP 404.
+
+The role that runs the migration owns `event_corrections`. The migration also applies the grants below when roles named `api_role` and `worker_role` already exist. For any other role name, run:
+
+```sql
+GRANT SELECT, INSERT, UPDATE ON event_corrections TO <API_ROLE>;
+GRANT USAGE ON SEQUENCE event_corrections_id_seq TO <API_ROLE>;
+GRANT SELECT ON event_corrections TO <WORKER_ROLE>;
+```
+
+`<API_ROLE>` is the role this process uses. `<WORKER_ROLE>` is the vision worker role. The worker only needs to read corrections so it can keep snapshots that have one. The API role does not receive `DELETE` on this table. It still only needs `SELECT` on the worker tables.
 
 ## Push notifications
 
@@ -222,7 +263,7 @@ Tokens are stored in API-owned tables from `src/CatStream.Api/Migrations/002_pus
 DATABASE_URL='postgres://<DB_USER>:<DB_PASSWORD>@127.0.0.1:5432/<DB_NAME>' /opt/catstream-api/CatStream.Api migrate
 ```
 
-`CATSTREAM_MIGRATE=true` runs the same script on startup. It is safe to run again. Today the API role only needs `SELECT` on the worker tables. The migrate command needs `CREATE` on schema `public` (a read-only role cannot create tables). If that role owns the new tables, it already has the rights it needs. If a different role serves the API, grant:
+`CATSTREAM_MIGRATE=true` runs `002_push.sql` and `003_event_corrections.sql` on startup. It is safe to run again. Today the API role only needs `SELECT` on the worker tables. The migrate command needs `CREATE` on schema `public` (a read-only role cannot create tables). If that role owns the new tables, it already has the rights it needs. If a different role serves the API, grant:
 
 ```sql
 GRANT SELECT, INSERT, UPDATE, DELETE ON push_tokens TO <DB_USER>;
@@ -239,7 +280,7 @@ The deploy job rewrites `/etc/catstream-api/env` and does not set these variable
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `CATSTREAM_MIGRATE` | `false` | Apply `002_push.sql` on startup. |
+| `CATSTREAM_MIGRATE` | `false` | Apply `002_push.sql` and `003_event_corrections.sql` on startup. |
 | `CatStream__Migrate` | same | ASP.NET alias. |
 | `CATSTREAM_PUSH_ENABLED` | `false` | Poll events and send Expo notifications. |
 | `CatStream__PushEnabled` | same | ASP.NET alias. |
@@ -258,7 +299,7 @@ The deploy job rewrites `/etc/catstream-api/env` and does not set these variable
 
 ## Schema
 
-This service does not create or alter tables. Integration tests create a disposable copy from `tests/CatStream.Api.Tests/Fixtures/001_init.sql`.
+This service does not create or alter the vision worker tables. Integration tests create a disposable copy from `tests/CatStream.Api.Tests/Fixtures/001_init.sql`.
 
 That file is the vision worker migration `migrations/001_init.sql`, applied at worker startup and by `python -m catstream_vision migrate`. The `events_cat_check` list in this copy uses the placeholders `CatA` and `CatB` in place of the worker's real cat names.
 
@@ -267,6 +308,8 @@ That file is the vision worker migration `migrations/001_init.sql`, applied at w
 - `camera_status (camera_id, connected, fps, mode, model_loaded, updated_at)`
 
 The worker stores eating and drinking sessions, and may store room-view `present` sessions. `confidence` is a number from 0 to 1, or null when the worker stored null. `endedAt` is JSON null when the worker stored null. This service does not migrate the worker database.
+
+The worker may add `events.snapshot_path` (a path relative to `CATSTREAM_SNAPSHOT_DIR`), `events.predicted_label`, and `events.snapshot_confidence`. This service reads those columns when they exist. `snapshot_path` is not part of the JSON. `event_corrections` is created by this service. See Event corrections.
 
 ## Tests
 

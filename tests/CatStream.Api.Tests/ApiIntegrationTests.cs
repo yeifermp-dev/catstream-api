@@ -30,6 +30,7 @@ public sealed class PostgresFixture : IAsyncLifetime
         await connection.OpenAsync();
         await connection.ExecuteAsync(
             """
+            DROP TABLE IF EXISTS event_corrections;
             DROP TABLE IF EXISTS events;
             DROP TABLE IF EXISTS camera_status;
             DROP TABLE IF EXISTS cameras;
@@ -52,7 +53,7 @@ public sealed class PostgresFixture : IAsyncLifetime
             """
             TRUNCATE push_tickets, push_sent, push_tokens;
             UPDATE push_state SET initialized = false, cursor_at = NULL, cursor_id = NULL WHERE id = 1;
-            TRUNCATE events, camera_status, cameras;
+            TRUNCATE event_corrections, events, camera_status, cameras;
             """);
     }
 }

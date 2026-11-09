@@ -11,17 +11,32 @@ public static class PushSchema
 
     public static async Task ApplyAsync(NpgsqlDataSource dataSource, CancellationToken cancellationToken = default)
     {
-        var sql = ReadSql();
+        await ExecuteAsync(dataSource, ReadSql(), cancellationToken);
+        await ExecuteAsync(dataSource, ReadCorrectionSql(), cancellationToken);
+    }
+
+    public static string ReadSql()
+    {
+        return ReadNamed("002_push.sql");
+    }
+
+    public static string ReadCorrectionSql()
+    {
+        return ReadNamed("003_event_corrections.sql");
+    }
+
+    private static async Task ExecuteAsync(NpgsqlDataSource dataSource, string sql, CancellationToken cancellationToken)
+    {
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    public static string ReadSql()
+    private static string ReadNamed(string fileName)
     {
         var assembly = typeof(PushSchema).Assembly;
-        var name = assembly.GetManifestResourceNames().Single(resource => resource.EndsWith("002_push.sql", StringComparison.Ordinal));
-        using var stream = assembly.GetManifestResourceStream(name) ?? throw new InvalidOperationException("Push migration SQL is missing from the assembly.");
+        var name = assembly.GetManifestResourceNames().Single(resource => resource.EndsWith(fileName, StringComparison.Ordinal));
+        using var stream = assembly.GetManifestResourceStream(name) ?? throw new InvalidOperationException("Migration SQL is missing from the assembly.");
         using var reader = new StreamReader(stream);
         return reader.ReadToEnd();
     }
