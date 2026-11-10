@@ -220,13 +220,13 @@ public static class Endpoints
 
             if (label is not null)
             {
-                if (!LabelCatalog.TryLoad(settings.LabelsPath, out var labels))
+                var loaded = LabelCatalog.Load(settings.LabelsPath);
+                if (!loaded.Succeeded)
                 {
-                    loggerFactory.CreateLogger("CatStream.Labels").LogWarning("labels file is unavailable");
-                    return Results.Json(new { error = "labels are unavailable" }, statusCode: StatusCodes.Status503ServiceUnavailable);
+                    return LabelsUnavailable(loggerFactory, loaded);
                 }
 
-                if (!labels.Contains(label, StringComparer.Ordinal))
+                if (!loaded.Labels.Contains(label, StringComparer.Ordinal))
                 {
                     return Results.BadRequest(new { error = "unknown label" });
                 }
@@ -256,13 +256,13 @@ public static class Endpoints
 
         api.MapGet("/labels", (CatStreamSettings settings, ILoggerFactory loggerFactory) =>
         {
-            if (!LabelCatalog.TryLoad(settings.LabelsPath, out var labels))
+            var loaded = LabelCatalog.Load(settings.LabelsPath);
+            if (!loaded.Succeeded)
             {
-                loggerFactory.CreateLogger("CatStream.Labels").LogWarning("labels file is unavailable");
-                return Results.Json(new { error = "labels are unavailable" }, statusCode: StatusCodes.Status503ServiceUnavailable);
+                return LabelsUnavailable(loggerFactory, loaded);
             }
 
-            return Results.Ok(new LabelsResponse(labels));
+            return Results.Ok(new LabelsResponse(loaded.Labels));
         });
 
         api.MapGet("/stats/daily", async (
@@ -344,6 +344,21 @@ public static class Endpoints
 
         limit = parsed;
         return true;
+    }
+
+    private static IResult LabelsUnavailable(ILoggerFactory loggerFactory, LabelCatalog.LoadResult loaded)
+    {
+        var logger = loggerFactory.CreateLogger("CatStream.Labels");
+        if (loaded.Path is null)
+        {
+            logger.LogWarning("labels file is unavailable: {Reason}", loaded.Reason);
+        }
+        else
+        {
+            logger.LogWarning("labels file is unavailable: {Reason} {Path}", loaded.Reason, loaded.Path);
+        }
+
+        return Results.Json(new { error = "labels are unavailable" }, statusCode: StatusCodes.Status503ServiceUnavailable);
     }
 
     private static EventResponse ToEvent(EventRow row)

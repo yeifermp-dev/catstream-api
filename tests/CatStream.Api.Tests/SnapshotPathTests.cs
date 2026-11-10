@@ -23,6 +23,13 @@ public class SnapshotPathTests
         Assert.Equal("/tmp/snapshots", configured.SnapshotDir);
         Assert.Equal("/tmp/labels.json", configured.LabelsPath);
 
+        var preferred = CatStreamSettings.Load(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["CATSTREAM_LABELS_PATH"] = "/tmp/from-env.json",
+            ["CatStream:LabelsPath"] = "/tmp/from-alias.json",
+        }).Build());
+        Assert.Equal("/tmp/from-env.json", preferred.LabelsPath);
+
         var placeholders = CatStreamSettings.Load(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["CATSTREAM_SNAPSHOT_DIR"] = "<SNAPSHOT_DIR>",
@@ -40,17 +47,19 @@ public class SnapshotPathTests
         {
             var path = Path.Combine(root.FullName, "labels.json");
             File.WriteAllText(path, "[\"z-label\",\"a-label\",\"m-label\"]");
-            Assert.True(LabelCatalog.TryLoad(path, out var labels));
-            Assert.Equal(["z-label", "a-label", "m-label"], labels);
+            var labels = LabelCatalog.Load(path);
+            Assert.True(labels.Succeeded);
+            Assert.Equal(["z-label", "a-label", "m-label"], labels.Labels);
 
             File.WriteAllText(path, "{\"labels\":[\"second\",\"first\"]}");
-            Assert.True(LabelCatalog.TryLoad(path, out var wrapped));
-            Assert.Equal(["second", "first"], wrapped);
+            var wrapped = LabelCatalog.Load(path);
+            Assert.True(wrapped.Succeeded);
+            Assert.Equal(["second", "first"], wrapped.Labels);
 
             File.WriteAllText(path, "[1,2]");
-            Assert.False(LabelCatalog.TryLoad(path, out _));
-            Assert.False(LabelCatalog.TryLoad(Path.Combine(root.FullName, "missing.json"), out _));
-            Assert.False(LabelCatalog.TryLoad(null, out _));
+            Assert.Equal(LabelCatalog.WrongShape, LabelCatalog.Load(path).Reason);
+            Assert.Equal(LabelCatalog.NotFound, LabelCatalog.Load(Path.Combine(root.FullName, "missing.json")).Reason);
+            Assert.Equal(LabelCatalog.NotConfigured, LabelCatalog.Load(null).Reason);
         }
         finally
         {
