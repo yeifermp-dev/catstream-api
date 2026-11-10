@@ -65,6 +65,7 @@ public sealed class CatStreamSettings
     public const string DefaultMediaMtxBaseUrl = "http://localhost:8888";
     public const string DefaultCameraIds = "cam1,cam2";
     public const int DefaultStatusMaxAgeSeconds = 30;
+    public const string DefaultSnapshotDir = "/var/lib/catstream/snapshots";
 
     public string? ConnectionString { get; init; }
     public string MediaMtxBaseUrl { get; init; } = DefaultMediaMtxBaseUrl;
@@ -78,6 +79,8 @@ public sealed class CatStreamSettings
     public PushSettings Push { get; init; } = PushSettings.Default;
     public WebPushSettings WebPush { get; init; } = WebPushSettings.Disabled;
     public AuthSettings Auth { get; init; } = AuthSettings.Disabled;
+    public string SnapshotDir { get; init; } = DefaultSnapshotDir;
+    public string? LabelsPath { get; init; }
 
     public static CatStreamSettings Load(IConfiguration configuration)
     {
@@ -101,6 +104,8 @@ public sealed class CatStreamSettings
         var migrate = ParseBool(Pick(configuration, "CATSTREAM_MIGRATE", "CatStream:Migrate"), false, "CATSTREAM_MIGRATE");
         var push = LoadPush(configuration);
         var webPush = LoadWebPush(configuration);
+        var snapshotDir = Pick(configuration, "CATSTREAM_SNAPSHOT_DIR", "CatStream:SnapshotDir") ?? DefaultSnapshotDir;
+        var labelsPath = Pick(configuration, "CATSTREAM_LABELS_PATH", "CatStream:LabelsPath");
 
         return new CatStreamSettings
         {
@@ -116,6 +121,8 @@ public sealed class CatStreamSettings
             Push = push,
             WebPush = webPush,
             Auth = auth,
+            SnapshotDir = snapshotDir,
+            LabelsPath = labelsPath,
         };
     }
 

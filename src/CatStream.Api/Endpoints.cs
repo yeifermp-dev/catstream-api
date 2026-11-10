@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json;
 using Npgsql;
 
 namespace CatStream.Api;
@@ -103,22 +104,165 @@ public static class Endpoints
             try
             {
                 var rows = await catalog.GetEventsAsync(cameraId, beforeUtc, limit, cancellationToken);
-                var events = rows.Select(row => new EventResponse(
-                    row.Id,
-                    row.CameraId,
-                    WorkerMapping.ToLabel(row.Cat, row.Activity),
-                    row.Cat,
-                    row.Activity,
-                    row.Confidence,
-                    ToOffset(row.StartedAt),
-                    row.EndedAt is { } ended ? ToOffset(ended) : null));
-                return Results.Ok(events);
+                return Results.Ok(rows.Select(ToEvent));
             }
             catch (NpgsqlException ex)
             {
                 logger.LogWarning(ex, "event query failed");
                 return DatabaseUnavailable();
             }
+        });
+
+        api.MapGet("/events/{id:guid}", async (
+            Guid id,
+            StreamCatalog catalog,
+            ILogger<StreamCatalog> logger,
+            CancellationToken cancellationToken) =>
+        {
+            if (!catalog.HasDatabase)
+            {
+                return DatabaseUnavailable();
+            }
+
+            try
+            {
+                var row = await catalog.GetEventAsync(id, cancellationToken);
+                return row is null ? Results.NotFound() : Results.Ok(ToEvent(row));
+            }
+            catch (NpgsqlException ex)
+            {
+                logger.LogWarning(ex, "event query failed");
+                return DatabaseUnavailable();
+            }
+        });
+
+        api.MapGet("/events/{id:guid}/snapshot", async (
+            Guid id,
+            HttpContext context,
+            StreamCatalog catalog,
+            CatStreamSettings settings,
+            ILoggerFactory loggerFactory,
+            CancellationToken cancellationToken) =>
+        {
+            if (!catalog.HasDatabase)
+            {
+                return DatabaseUnavailable();
+            }
+
+            string? relative;
+            try
+            {
+                relative = await catalog.GetSnapshotRelativePathAsync(id, cancellationToken);
+            }
+            catch (NpgsqlException ex)
+            {
+                loggerFactory.CreateLogger("CatStream.Snapshot").LogWarning(ex, "snapshot lookup failed");
+                return DatabaseUnavailable();
+            }
+
+            if (string.IsNullOrWhiteSpace(relative))
+            {
+                return Results.NotFound();
+            }
+
+            var opened = SnapshotFiles.Open(settings.SnapshotDir, relative);
+            if (opened.Status == SnapshotFiles.OpenStatus.Denied)
+            {
+                loggerFactory.CreateLogger("CatStream.Snapshot").LogWarning(
+                    "snapshot file is not readable for event {EventId}",
+                    id);
+                return Results.NotFound();
+            }
+
+            if (opened.Status == SnapshotFiles.OpenStatus.Rejected)
+            {
+                opened.Stream?.Dispose();
+                return Results.BadRequest(new { error = "invalid snapshot" });
+            }
+
+            if (opened.Status != SnapshotFiles.OpenStatus.Opened || opened.Stream is null)
+            {
+                opened.Stream?.Dispose();
+                return Results.NotFound();
+            }
+
+            context.Response.Headers.CacheControl = "private";
+            return Results.Stream(opened.Stream, "image/jpeg");
+        });
+
+        api.MapPut("/events/{id:guid}/correction", async (
+            Guid id,
+            HttpRequest request,
+            StreamCatalog catalog,
+            CatStreamSettings settings,
+            ILoggerFactory loggerFactory,
+            CancellationToken cancellationToken) =>
+        {
+            CorrectionInput? input;
+            try
+            {
+                input = await request.ReadFromJsonAsync<CorrectionInput>(cancellationToken);
+            }
+            catch (JsonException)
+            {
+                return Results.BadRequest(new { error = "correction body is invalid" });
+            }
+
+            if (input is null)
+            {
+                return Results.BadRequest(new { error = "correction body is invalid" });
+            }
+
+            if (!CorrectionInput.TryNormalize(input, out var label, out var status, out var error))
+            {
+                return Results.BadRequest(new { error });
+            }
+
+            if (label is not null)
+            {
+                if (!LabelCatalog.TryLoad(settings.LabelsPath, out var labels))
+                {
+                    loggerFactory.CreateLogger("CatStream.Labels").LogWarning("labels file is unavailable");
+                    return Results.Json(new { error = "labels are unavailable" }, statusCode: StatusCodes.Status503ServiceUnavailable);
+                }
+
+                if (!labels.Contains(label, StringComparer.Ordinal))
+                {
+                    return Results.BadRequest(new { error = "unknown label" });
+                }
+            }
+
+            if (!catalog.HasDatabase)
+            {
+                return DatabaseUnavailable();
+            }
+
+            try
+            {
+                var saved = await catalog.UpsertCorrectionAsync(id, label, status, cancellationToken);
+                if (saved is null)
+                {
+                    return Results.NotFound();
+                }
+
+                return Results.Ok(new CorrectionResponse(saved.Label, saved.Status, ToOffset(saved.UpdatedAt)));
+            }
+            catch (NpgsqlException ex)
+            {
+                loggerFactory.CreateLogger("CatStream.Corrections").LogWarning(ex, "correction upsert failed");
+                return DatabaseUnavailable();
+            }
+        });
+
+        api.MapGet("/labels", (CatStreamSettings settings, ILoggerFactory loggerFactory) =>
+        {
+            if (!LabelCatalog.TryLoad(settings.LabelsPath, out var labels))
+            {
+                loggerFactory.CreateLogger("CatStream.Labels").LogWarning("labels file is unavailable");
+                return Results.Json(new { error = "labels are unavailable" }, statusCode: StatusCodes.Status503ServiceUnavailable);
+            }
+
+            return Results.Ok(new LabelsResponse(labels));
         });
 
         api.MapGet("/stats/daily", async (
@@ -202,6 +346,29 @@ public static class Endpoints
         return true;
     }
 
+    private static EventResponse ToEvent(EventRow row)
+    {
+        CorrectionResponse? correction = null;
+        if (row.CorrectionStatus is not null && row.CorrectionUpdatedAt is { } updated)
+        {
+            correction = new CorrectionResponse(row.CorrectionLabel, row.CorrectionStatus, ToOffset(updated));
+        }
+
+        return new EventResponse(
+            row.Id,
+            row.CameraId,
+            WorkerMapping.ToLabel(row.Cat, row.Activity),
+            row.Cat,
+            row.Activity,
+            row.Confidence,
+            ToOffset(row.StartedAt),
+            row.EndedAt is { } ended ? ToOffset(ended) : null,
+            row.PredictedLabel,
+            row.SnapshotConfidence,
+            row.HasSnapshot,
+            correction);
+    }
+
     private static DateTimeOffset ToOffset(DateTime value)
     {
         var utc = value.Kind switch
@@ -270,7 +437,15 @@ public sealed record EventResponse(
     string Activity,
     double? Confidence,
     DateTimeOffset StartedAt,
-    DateTimeOffset? EndedAt);
+    DateTimeOffset? EndedAt,
+    string? PredictedLabel,
+    double? SnapshotConfidence,
+    bool HasSnapshot,
+    CorrectionResponse? Correction);
+
+public sealed record CorrectionResponse(string? Label, string Status, DateTimeOffset UpdatedAt);
+
+public sealed record LabelsResponse(IReadOnlyList<string> Labels);
 
 public sealed record DailyStatsResponse(string Date, string Timezone, IReadOnlyList<CatCountResponse> Cats);
 

@@ -373,6 +373,8 @@ public class WebPushTests
             "SELECT pg_get_serial_sequence('web_push_subscriptions', 'id')");
         Assert.Equal("public.web_push_subscriptions_id_seq", sequence);
         Assert.True(await connection.ExecuteScalarAsync<bool>(
+            "SELECT to_regclass('public.event_corrections') IS NOT NULL"));
+        Assert.True(await connection.ExecuteScalarAsync<bool>(
             "SELECT has_sequence_privilege(current_user, 'web_push_subscriptions_id_seq', 'USAGE')"));
         Assert.True(await connection.ExecuteScalarAsync<bool>(
             "SELECT has_table_privilege(current_user, 'web_push_subscriptions', 'INSERT')"));
