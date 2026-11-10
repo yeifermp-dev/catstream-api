@@ -13,6 +13,7 @@ public static class PushSchema
     {
         await ExecuteAsync(dataSource, ReadSql(), cancellationToken);
         await ExecuteAsync(dataSource, ReadCorrectionSql(), cancellationToken);
+        await ExecuteAsync(dataSource, ReadWebPushSql(), cancellationToken);
     }
 
     public static string ReadSql()
@@ -23,6 +24,11 @@ public static class PushSchema
     public static string ReadCorrectionSql()
     {
         return ReadNamed("003_event_corrections.sql");
+    }
+
+    public static string ReadWebPushSql()
+    {
+        return ReadNamed("004_web_push.sql");
     }
 
     private static async Task ExecuteAsync(NpgsqlDataSource dataSource, string sql, CancellationToken cancellationToken)

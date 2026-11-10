@@ -72,11 +72,30 @@ if (settings.Push.Enabled)
         AllowAutoRedirect = false,
         AutomaticDecompression = DecompressionMethods.All,
     });
+}
+
+if (settings.WebPush.Enabled)
+{
+    builder.Services.AddHttpClient("web-push", client => client.Timeout = TimeSpan.FromSeconds(15))
+        .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false,
+            UseCookies = false,
+            AutomaticDecompression = DecompressionMethods.None,
+        });
+    builder.Services.AddSingleton<IWebPushSender>(sp => new WebPushClientSender(
+        sp.GetRequiredService<IHttpClientFactory>().CreateClient("web-push"),
+        sp.GetRequiredService<CatStreamSettings>().WebPush));
+}
+
+if (settings.Push.Enabled || settings.WebPush.Enabled)
+{
     builder.Services.AddSingleton(sp => new PushNotifier(
         sp.GetService<NpgsqlDataSource>(),
-        sp.GetRequiredService<ExpoPushClient>(),
+        settings.Push.Enabled ? sp.GetRequiredService<ExpoPushClient>() : null,
         sp.GetRequiredService<CatStreamSettings>(),
-        sp.GetRequiredService<ILogger<PushNotifier>>()));
+        sp.GetRequiredService<ILogger<PushNotifier>>(),
+        settings.WebPush.Enabled ? sp.GetRequiredService<IWebPushSender>() : null));
     builder.Services.AddHostedService<PushWorker>();
 }
 builder.Services.AddSingleton(sp => new CloudflareAccessValidator(
@@ -141,10 +160,11 @@ builder.WebHost.ConfigureKestrel(options => options.AddServerHeader = false);
 
 var app = builder.Build();
 app.Logger.LogInformation(
-    "auth entra {EntraEnabled} cloudflare {CloudflareEnabled} push {PushEnabled}",
+    "auth entra {EntraEnabled} cloudflare {CloudflareEnabled} push {PushEnabled} webpush {WebPushEnabled}",
     settings.Auth.EntraEnabled,
     settings.Auth.CloudflareEnabled,
-    settings.Push.Enabled);
+    settings.Push.Enabled,
+    settings.WebPush.Enabled);
 
 app.Use(async (context, next) =>
 {

@@ -9,7 +9,8 @@ public sealed class PushNotifier
     private const int ExpoBatchSize = 100;
 
     private readonly NpgsqlDataSource? _dataSource;
-    private readonly ExpoPushClient _expo;
+    private readonly ExpoPushClient? _expo;
+    private readonly IWebPushSender? _webPush;
     private readonly CatStreamSettings _settings;
     private readonly ILogger<PushNotifier> _logger;
 
@@ -18,12 +19,18 @@ public sealed class PushNotifier
         DefaultTypeMap.MatchNamesWithUnderscores = true;
     }
 
-    public PushNotifier(NpgsqlDataSource? dataSource, ExpoPushClient expo, CatStreamSettings settings, ILogger<PushNotifier> logger)
+    public PushNotifier(
+        NpgsqlDataSource? dataSource,
+        ExpoPushClient? expo,
+        CatStreamSettings settings,
+        ILogger<PushNotifier> logger,
+        IWebPushSender? webPush = null)
     {
         _dataSource = dataSource;
         _expo = expo;
         _settings = settings;
         _logger = logger;
+        _webPush = webPush;
     }
 
     public async Task PollAsync(CancellationToken cancellationToken)
@@ -71,13 +78,27 @@ public sealed class PushNotifier
                 return;
             }
 
-            var tokens = (await connection.QueryAsync<string>(new CommandDefinition(
-                "SELECT token FROM push_tokens WHERE disabled_at IS NULL ORDER BY token",
-                cancellationToken: cancellationToken))).AsList();
+            var tokens = _expo is null
+                ? []
+                : (await connection.QueryAsync<string>(new CommandDefinition(
+                    "SELECT token FROM push_tokens WHERE disabled_at IS NULL ORDER BY token",
+                    cancellationToken: cancellationToken))).AsList();
             var pending = await SelectPendingAsync(connection, rows, cancellationToken);
-            if (tokens.Count > 0 && pending.Count > 0)
+            var delivered = false;
+            if (_expo is not null && tokens.Count > 0 && pending.Count > 0)
             {
                 await SendAsync(connection, tokens, pending, cancellationToken);
+                delivered = true;
+            }
+
+            if (_webPush is not null && pending.Count > 0 && await SendWebAsync(connection, pending, cancellationToken))
+            {
+                delivered = true;
+            }
+
+            if (delivered)
+            {
+                await MarkSentAsync(connection, pending, cancellationToken);
             }
 
             var last = rows[^1];
@@ -150,6 +171,7 @@ public sealed class PushNotifier
         IReadOnlyList<EventNotice> pending,
         CancellationToken cancellationToken)
     {
+        var expo = _expo ?? throw new InvalidOperationException("Expo push is not configured.");
         var messages = new List<ExpoMessage>(pending.Count * tokens.Count);
         foreach (var row in pending)
         {
@@ -168,10 +190,111 @@ public sealed class PushNotifier
         for (var offset = 0; offset < messages.Count; offset += ExpoBatchSize)
         {
             var chunk = messages.Skip(offset).Take(ExpoBatchSize).ToArray();
-            var tickets = await _expo.SendAsync(chunk, cancellationToken);
+            var tickets = await expo.SendAsync(chunk, cancellationToken);
             await StoreTicketsAsync(connection, tickets, cancellationToken);
         }
 
+        _logger.LogInformation("push sent {Events} events to {Tokens} tokens", pending.Count, tokens.Count);
+    }
+
+    private async Task<bool> SendWebAsync(
+        NpgsqlConnection connection,
+        IReadOnlyList<EventNotice> pending,
+        CancellationToken cancellationToken)
+    {
+        var subscriptions = (await connection.QueryAsync<WebSubRow>(new CommandDefinition(
+            """
+            SELECT id, endpoint, p256dh, auth
+            FROM web_push_subscriptions
+            ORDER BY id
+            """,
+            cancellationToken: cancellationToken))).AsList();
+        if (subscriptions.Count == 0 || _webPush is null)
+        {
+            return false;
+        }
+
+        var active = subscriptions.ToList();
+        foreach (var row in pending)
+        {
+            var payload = System.Text.Json.JsonSerializer.Serialize(new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["title"] = "CatStream",
+                ["body"] = row.Cat + " is " + row.Activity,
+                ["url"] = "/events",
+                ["eventId"] = row.Id.ToString("D"),
+                ["tag"] = "event-" + row.Id.ToString("D"),
+            });
+            var message = new WebPushMessage(payload, row.Id.ToString("N"));
+            foreach (var subscription in active.ToArray())
+            {
+                var target = new WebPushSubscriptionTarget(subscription.Id, subscription.Endpoint, subscription.P256dh, subscription.Auth);
+                WebPushSendResult result;
+                try
+                {
+                    result = await _webPush.SendAsync(target, message, cancellationToken);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(
+                        "web push failed for subscription {SubscriptionId} status {StatusCode} error {ErrorType}",
+                        subscription.Id,
+                        0,
+                        ex.GetType().Name);
+                    await IncrementFailureAsync(connection, subscription.Id, cancellationToken);
+                    continue;
+                }
+
+                if (result.Result == WebPushResult.Sent)
+                {
+                    await connection.ExecuteAsync(new CommandDefinition(
+                        """
+                        UPDATE web_push_subscriptions
+                        SET last_success_at = now(), failure_count = 0
+                        WHERE id = @Id
+                        """,
+                        new { subscription.Id },
+                        cancellationToken: cancellationToken));
+                    continue;
+                }
+
+                if (result.Result == WebPushResult.Gone)
+                {
+                    await connection.ExecuteAsync(new CommandDefinition(
+                        "DELETE FROM web_push_subscriptions WHERE id = @Id",
+                        new { subscription.Id },
+                        cancellationToken: cancellationToken));
+                    active.Remove(subscription);
+                    _logger.LogInformation("web push subscription {SubscriptionId} removed status {StatusCode}", subscription.Id, result.StatusCode ?? 0);
+                    continue;
+                }
+
+                await IncrementFailureAsync(connection, subscription.Id, cancellationToken);
+                _logger.LogWarning(
+                    "web push failed for subscription {SubscriptionId} status {StatusCode}",
+                    subscription.Id,
+                    result.StatusCode ?? 0);
+            }
+        }
+
+        _logger.LogInformation("web push sent {Events} events to {Subscriptions} subscriptions", pending.Count, subscriptions.Count);
+        return true;
+    }
+
+    private static async Task IncrementFailureAsync(NpgsqlConnection connection, long id, CancellationToken cancellationToken)
+    {
+        await connection.ExecuteAsync(new CommandDefinition(
+            "UPDATE web_push_subscriptions SET failure_count = failure_count + 1 WHERE id = @Id",
+            new { Id = id },
+            cancellationToken: cancellationToken));
+    }
+
+    private static async Task MarkSentAsync(NpgsqlConnection connection, IReadOnlyList<EventNotice> pending, CancellationToken cancellationToken)
+    {
         var sentAt = DateTime.UtcNow;
         foreach (var row in pending)
         {
@@ -184,12 +307,16 @@ public sealed class PushNotifier
                 new { EventId = row.Id, Cat = row.Cat, SentAt = sentAt },
                 cancellationToken: cancellationToken));
         }
-
-        _logger.LogInformation("push sent {Events} events to {Tokens} tokens", pending.Count, tokens.Count);
     }
 
     private async Task CheckReceiptsAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
+        if (_expo is null)
+        {
+            return;
+        }
+
+        var expo = _expo;
         var readyAt = DateTime.UtcNow - _settings.Push.ReceiptDelay;
         var tickets = (await connection.QueryAsync<TicketRow>(new CommandDefinition(
             """
@@ -206,7 +333,7 @@ public sealed class PushNotifier
             return;
         }
 
-        var receipts = await _expo.GetReceiptsAsync(tickets.Select(ticket => ticket.TicketId).ToArray(), cancellationToken);
+        var receipts = await expo.GetReceiptsAsync(tickets.Select(ticket => ticket.TicketId).ToArray(), cancellationToken);
         var disable = new List<string>();
         var done = new List<string>();
         var staleBefore = DateTime.UtcNow.AddHours(-24);
@@ -338,5 +465,13 @@ public sealed class PushNotifier
         public string TicketId { get; set; } = "";
         public string Token { get; set; } = "";
         public DateTime CreatedAt { get; set; }
+    }
+
+    private sealed class WebSubRow
+    {
+        public long Id { get; set; }
+        public string Endpoint { get; set; } = "";
+        public string P256dh { get; set; } = "";
+        public string Auth { get; set; } = "";
     }
 }

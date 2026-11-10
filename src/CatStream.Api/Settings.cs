@@ -2,6 +2,29 @@ using Npgsql;
 
 namespace CatStream.Api;
 
+public sealed class WebPushSettings
+{
+    public static WebPushSettings Disabled { get; } = new(false, null, null, null);
+
+    public WebPushSettings(bool enabled, string? publicKey, string? privateKey, string? subject)
+    {
+        Enabled = enabled;
+        PublicKey = publicKey;
+        PrivateKey = privateKey;
+        Subject = subject;
+    }
+
+    public bool Enabled { get; }
+    public string? PublicKey { get; }
+    public string? PrivateKey { get; }
+    public string? Subject { get; }
+
+    public override string ToString()
+    {
+        return Enabled ? "WebPushSettings(enabled)" : "WebPushSettings(disabled)";
+    }
+}
+
 public sealed record PushSettings(
     bool Enabled,
     IReadOnlySet<string> Activities,
@@ -54,6 +77,7 @@ public sealed class CatStreamSettings
     public bool WebRootMissing { get; init; }
     public bool MigrateOnStartup { get; init; }
     public PushSettings Push { get; init; } = PushSettings.Default;
+    public WebPushSettings WebPush { get; init; } = WebPushSettings.Disabled;
     public AuthSettings Auth { get; init; } = AuthSettings.Disabled;
     public string SnapshotDir { get; init; } = DefaultSnapshotDir;
     public string? LabelsPath { get; init; }
@@ -79,6 +103,7 @@ public sealed class CatStreamSettings
         var webRootFound = TryUseWebRoot(webRootConfigured, out var webRoot);
         var migrate = ParseBool(Pick(configuration, "CATSTREAM_MIGRATE", "CatStream:Migrate"), false, "CATSTREAM_MIGRATE");
         var push = LoadPush(configuration);
+        var webPush = LoadWebPush(configuration);
         var snapshotDir = Pick(configuration, "CATSTREAM_SNAPSHOT_DIR", "CatStream:SnapshotDir") ?? DefaultSnapshotDir;
         var labelsPath = Pick(configuration, "CATSTREAM_LABELS_PATH", "CatStream:LabelsPath");
 
@@ -94,10 +119,75 @@ public sealed class CatStreamSettings
             WebRootMissing = webRootConfigured is not null && !webRootFound,
             MigrateOnStartup = migrate,
             Push = push,
+            WebPush = webPush,
             Auth = auth,
             SnapshotDir = snapshotDir,
             LabelsPath = labelsPath,
         };
+    }
+
+    private static WebPushSettings LoadWebPush(IConfiguration configuration)
+    {
+        var enabled = ParseBool(Pick(configuration, "CATSTREAM_WEBPUSH_ENABLED", "CatStream:WebPushEnabled"), false, "CATSTREAM_WEBPUSH_ENABLED");
+        if (!enabled)
+        {
+            return WebPushSettings.Disabled;
+        }
+
+        var publicKey = Pick(configuration, "CATSTREAM_VAPID_PUBLIC_KEY", "CatStream:VapidPublicKey");
+        var privateKey = Pick(configuration, "CATSTREAM_VAPID_PRIVATE_KEY", "CatStream:VapidPrivateKey");
+        var privateFile = Pick(configuration, "CATSTREAM_VAPID_PRIVATE_KEY_FILE", "CatStream:VapidPrivateKeyFile");
+        var subject = Pick(configuration, "CATSTREAM_VAPID_SUBJECT", "CatStream:VapidSubject");
+        var missing = new List<string>();
+        if (publicKey is null)
+        {
+            missing.Add("CATSTREAM_VAPID_PUBLIC_KEY");
+        }
+
+        if (privateKey is null && privateFile is null)
+        {
+            missing.Add("CATSTREAM_VAPID_PRIVATE_KEY or CATSTREAM_VAPID_PRIVATE_KEY_FILE");
+        }
+
+        if (subject is null)
+        {
+            missing.Add("CATSTREAM_VAPID_SUBJECT");
+        }
+
+        if (missing.Count > 0)
+        {
+            throw new InvalidOperationException(
+                "CATSTREAM_WEBPUSH_ENABLED is true but required Web Push settings are missing: " + string.Join(", ", missing) + ".");
+        }
+
+        if (!VapidKeys.IsSubject(subject))
+        {
+            throw new InvalidOperationException("CATSTREAM_VAPID_SUBJECT must be a mailto: address or an absolute http(s) URL.");
+        }
+
+        string material;
+        string sourceName;
+        if (privateFile is not null)
+        {
+            if (!VapidKeys.TryReadPrivateFile(privateFile, out material, out var fileError))
+            {
+                throw new InvalidOperationException(fileError);
+            }
+
+            sourceName = "CATSTREAM_VAPID_PRIVATE_KEY_FILE";
+        }
+        else
+        {
+            material = privateKey!;
+            sourceName = "CATSTREAM_VAPID_PRIVATE_KEY";
+        }
+
+        if (!VapidKeys.TryLoadPair(publicKey!, material, sourceName, out var normalizedPrivate, out var keyError))
+        {
+            throw new InvalidOperationException(keyError);
+        }
+
+        return new WebPushSettings(true, publicKey, normalizedPrivate, subject);
     }
 
     private static IReadOnlyDictionary<string, string> ParseCameraKinds(string? text)
