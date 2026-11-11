@@ -14,6 +14,7 @@ public static class PushSchema
         await ExecuteAsync(dataSource, ReadSql(), cancellationToken);
         await ExecuteAsync(dataSource, ReadCorrectionSql(), cancellationToken);
         await ExecuteAsync(dataSource, ReadWebPushSql(), cancellationToken);
+        await ExecuteAsync(dataSource, ReadEventDeleteSql(), cancellationToken);
     }
 
     public static string ReadSql()
@@ -29,6 +30,11 @@ public static class PushSchema
     public static string ReadWebPushSql()
     {
         return ReadNamed("004_web_push.sql");
+    }
+
+    public static string ReadEventDeleteSql()
+    {
+        return ReadNamed("005_event_delete.sql");
     }
 
     private static async Task ExecuteAsync(NpgsqlDataSource dataSource, string sql, CancellationToken cancellationToken)

@@ -11,20 +11,59 @@ public static class SnapshotFiles
         Missing,
         Rejected,
         Denied,
+        Removed,
     }
 
     public readonly record struct OpenResult(OpenStatus Status, Stream? Stream);
 
     public static OpenResult Open(string snapshotDir, string? relativePath)
     {
-        if (!TryLexicalRelative(relativePath, out var segments))
+        if (!TryResolveInside(snapshotDir, relativePath, out var fullPath, out var status))
         {
-            return new OpenResult(OpenStatus.Rejected, null);
+            return new OpenResult(status, null);
         }
 
-        if (!TryRealDirectory(snapshotDir, out var root, out var rootStatus))
+        return TryOpenFile(fullPath);
+    }
+
+    public static OpenStatus Remove(string snapshotDir, string? relativePath)
+    {
+        if (!TryResolveInside(snapshotDir, relativePath, out var fullPath, out var status))
         {
-            return new OpenResult(rootStatus, null);
+            return status;
+        }
+
+        try
+        {
+            File.Delete(fullPath);
+            return OpenStatus.Removed;
+        }
+        catch (Exception ex) when (IsNotFound(ex))
+        {
+            return OpenStatus.Missing;
+        }
+        catch (Exception ex) when (IsAccessDenied(ex))
+        {
+            return OpenStatus.Denied;
+        }
+        catch (IOException)
+        {
+            return OpenStatus.Denied;
+        }
+    }
+
+    private static bool TryResolveInside(string snapshotDir, string? relativePath, out string fullPath, out OpenStatus status)
+    {
+        fullPath = "";
+        if (!TryLexicalRelative(relativePath, out var segments))
+        {
+            status = OpenStatus.Rejected;
+            return false;
+        }
+
+        if (!TryRealDirectory(snapshotDir, out var root, out status))
+        {
+            return false;
         }
 
         var current = root;
@@ -32,26 +71,31 @@ public static class SnapshotFiles
         {
             if (!TryCombine(current, segment, out var next))
             {
-                return new OpenResult(OpenStatus.Rejected, null);
+                status = OpenStatus.Rejected;
+                return false;
             }
 
             if (!IsInside(root, next))
             {
-                return new OpenResult(OpenStatus.Rejected, null);
+                status = OpenStatus.Rejected;
+                return false;
             }
 
-            if (!TryResolveEntry(next, root, out current, out var entryStatus))
+            if (!TryResolveEntry(next, root, out current, out status))
             {
-                return new OpenResult(entryStatus, null);
+                return false;
             }
         }
 
         if (!IsFileInside(root, current))
         {
-            return new OpenResult(OpenStatus.Rejected, null);
+            status = OpenStatus.Rejected;
+            return false;
         }
 
-        return TryOpenFile(current);
+        fullPath = current;
+        status = OpenStatus.Opened;
+        return true;
     }
 
     private static bool TryLexicalRelative(string? relative, out string[] segments)

@@ -202,6 +202,8 @@ JSON, camelCase.
 - `GET /api/cameras`
 - `GET /api/events?limit=50&before=<ISO-8601>&cameraId=<id>` (`limit` defaults to 50, maximum 200). Events are sorted by `startedAt` descending. `before` is exclusive: a row is included only when `startedAt` is strictly earlier than that timestamp.
 - `GET /api/events/{id}` returns one event in the same shape as a list row.
+- `DELETE /api/events/{id}` removes that event. `{id}` must be a uuid. Success is HTTP 204. An unknown event is HTTP 404. A value that is not a uuid is HTTP 400.
+- `DELETE /api/events?confirm=all` removes every event and returns `{ "deleted": n }`. Without `confirm=all` the response is HTTP 400 and nothing is deleted.
 - `GET /api/labels` returns `{ "labels": [ ... ] }` in `labels.json` order.
 - `GET /api/events/{id}/snapshot` returns the event JPEG.
 - `PUT /api/events/{id}/correction` stores a label, or `skip` or `unclear`.
@@ -229,7 +231,9 @@ MediaMTX v1.18 and later answers `index.m3u8` with `302 Location: /{camera}/inde
 
 `GET /api/events/{id}/snapshot` returns `image/jpeg` with `Cache-Control: private`. `{id}` is the event uuid. The stored path is relative to `CATSTREAM_SNAPSHOT_DIR` (default `/var/lib/catstream/snapshots`, the directory the worker writes, outside the install directories). The file is served only when every path component stays inside that directory. `..`, an absolute path, and a symlink that resolves outside the directory are rejected with HTTP 400 `{ "error": "invalid snapshot" }`. A missing column, a blank path, a missing file, and a directory are HTTP 404. The body never includes the filesystem path.
 
-The API service user needs read (`r`) on the snapshot files and read and execute (`r-x`) on the directories under `/var/lib/catstream/snapshots`, plus execute (`x`) on `/var/lib/catstream`. The snapshot root is setgid mode `2750`, directories under it stay in the shared group, and files are mode `0640`. Membership in that shared group provides the access. No write access is needed, and no access to `/opt` paths is needed. If a directory or file denies access, the snapshot request returns HTTP 404, not HTTP 500. The process logs that failure once for the request, and the log line does not include the filesystem path.
+The API service user needs read (`r`) on the snapshot files and read and execute (`r-x`) on the directories under `/var/lib/catstream/snapshots`, plus execute (`x`) on `/var/lib/catstream`. The snapshot root is setgid mode `2750`, directories under it stay in the shared group, and files are mode `0640`. Membership in that shared group provides the access. No write access is needed to read a snapshot, and no access to `/opt` paths is needed. If a directory or file denies access, the snapshot request returns HTTP 404, not HTTP 500. The process logs that failure once for the request, and the log line does not include the filesystem path.
+
+Deleting an event also tries to unlink its snapshot. The path check is the same one the snapshot route uses, so a stored path cannot escape the snapshot directory. Unlink needs write on the directory. With mode `2750` the shared group can read and search but not unlink, so the delete often leaves the file behind. That failure is logged once, without the file contents, and the HTTP delete still succeeds. The recommended fix is for the worker, which owns the directory, to delete snapshot files whose event row is gone. That keeps mode `2750`. Giving the shared group write on the snapshot directories (mode `2770`, setgid kept, files still `0640`) lets this process unlink them instead, and is the wider option.
 
 The deploy job rewrites `/etc/catstream-api/env` and does not set these variables. Keep them in a systemd drop-in:
 
@@ -242,7 +246,7 @@ Environment=CATSTREAM_LABELS_PATH=<LABELS_PATH>
 
 Reload systemd and restart the service after adding it. Omit `CATSTREAM_SNAPSHOT_DIR` to use the default above.
 
-Corrections are stored by `src/CatStream.Api/Migrations/003_event_corrections.sql`. The migrate command applies `002_push.sql`, then this file, then `004_web_push.sql`. It is safe to run again. `events.id` is `uuid`, and `event_corrections.event_id` is that same `uuid`. `GET /api/events/{id}`, the snapshot route, and the correction route accept it. Deleting an event deletes its correction.
+Corrections are stored by `src/CatStream.Api/Migrations/003_event_corrections.sql`. The migrate command applies `002_push.sql`, then this file, then `004_web_push.sql`, then `005_event_delete.sql`. It is safe to run again. `events.id` is `uuid`, and `event_corrections.event_id` is that same `uuid`. `GET /api/events/{id}`, `DELETE /api/events/{id}`, the snapshot route, and the correction route accept it. Deleting an event deletes its correction through `ON DELETE CASCADE`. `DELETE /api/events?confirm=all` runs in one transaction.
 
 The worker migration `003_event_snapshots.sql` adds `events.snapshot_path text` (relative to the snapshot directory), `events.predicted_label text`, and `events.snapshot_confidence real`. This service does not create those columns. When any of them is absent, event reads still succeed, `hasSnapshot` is false, and the snapshot route returns HTTP 404. The worker migration does not grant on `event_corrections`.
 
@@ -254,7 +258,15 @@ GRANT USAGE ON SEQUENCE event_corrections_id_seq TO <API_ROLE>;
 GRANT SELECT ON event_corrections TO <WORKER_ROLE>;
 ```
 
-`<API_ROLE>` is the role this process uses. `<WORKER_ROLE>` is the vision worker role. The worker only needs to read corrections so it can keep snapshots that have one. The API role does not receive `DELETE` on this table. It still only needs `SELECT` on the worker tables.
+`<API_ROLE>` is the role this process uses. `<WORKER_ROLE>` is the vision worker role. The worker only needs to read corrections so it can keep snapshots that have one. The API role does not receive `DELETE` on `event_corrections`. Cascade delete uses the foreign key.
+
+`events` is created by the worker, and this process otherwise only needs `SELECT` on the worker tables. Deleting an event also needs:
+
+```sql
+GRANT DELETE ON TABLE events TO <API_ROLE>;
+```
+
+`005_event_delete.sql` applies that grant when a role named `api_role` exists and the role running the migration owns `events` or is a superuser. It does not change the worker schema and does not require a worker-repo migration. If the API role is not the owner of `events`, the owner runs the statement above. Until that grant exists, delete routes return HTTP 503.
 
 ## Push notifications
 
@@ -268,7 +280,7 @@ Tokens and Web Push subscriptions are stored in API-owned tables from `src/CatSt
 DATABASE_URL='postgres://<DB_USER>:<DB_PASSWORD>@127.0.0.1:5432/<DB_NAME>' /opt/catstream-api/CatStream.Api migrate
 ```
 
-`CATSTREAM_MIGRATE=true` runs `002_push.sql`, then `003_event_corrections.sql`, then `004_web_push.sql` on startup. It is safe to run again. Today the API role only needs `SELECT` on the worker tables. The migrate command needs `CREATE` on schema `public` (a read-only role cannot create tables). If that role owns the new tables, it already has the rights it needs. If a different role serves the API, grant:
+`CATSTREAM_MIGRATE=true` runs `002_push.sql`, then `003_event_corrections.sql`, then `004_web_push.sql`, then `005_event_delete.sql` on startup. It is safe to run again. The API role needs `SELECT` on the worker tables and `DELETE` on `events`. See Event corrections for that grant. The migrate command needs `CREATE` on schema `public` (a read-only role cannot create tables). If that role owns the new tables, it already has the rights it needs. If a different role serves the API, grant:
 
 ```sql
 GRANT SELECT, INSERT, UPDATE, DELETE ON push_tokens TO <DB_USER>;
@@ -287,7 +299,7 @@ The deploy job rewrites `/etc/catstream-api/env` and does not set these variable
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `CATSTREAM_MIGRATE` | `false` | Apply `002_push.sql`, then `003_event_corrections.sql`, then `004_web_push.sql` on startup. |
+| `CATSTREAM_MIGRATE` | `false` | Apply `002_push.sql`, then `003_event_corrections.sql`, then `004_web_push.sql`, then `005_event_delete.sql` on startup. |
 | `CatStream__Migrate` | same | ASP.NET alias. |
 | `CATSTREAM_PUSH_ENABLED` | `false` | Poll events and send Expo notifications. |
 | `CatStream__PushEnabled` | same | ASP.NET alias. |

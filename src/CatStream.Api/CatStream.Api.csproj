@@ -10,6 +10,7 @@
     <EmbeddedResource Include="Migrations\002_push.sql" />
     <EmbeddedResource Include="Migrations\003_event_corrections.sql" />
     <EmbeddedResource Include="Migrations\004_web_push.sql" />
+    <EmbeddedResource Include="Migrations\005_event_delete.sql" />
   </ItemGroup>
 
   <ItemGroup>
