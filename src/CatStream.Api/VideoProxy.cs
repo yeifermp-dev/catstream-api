@@ -29,7 +29,8 @@ public sealed class VideoProxy
             return;
         }
 
-        if (!ProxyPath.TryCreateUpstream(_settings.MediaMtxBaseUrl, cameraId, relative, context.Request.QueryString.Value, out var upstream))
+        var query = QueryTokens.WithoutAccessToken(context.Request.QueryString.Value);
+        if (!ProxyPath.TryCreateUpstream(_settings.MediaMtxBaseUrl, cameraId, relative, query, out var upstream))
         {
             context.Response.StatusCode = StatusCodes.Status400BadRequest;
             await context.Response.WriteAsJsonAsync(new { error = "invalid path" }, cancellationToken);
@@ -123,7 +124,8 @@ public sealed class VideoProxy
         if (IsPlaylist(relative, response.Content.Headers.ContentType?.MediaType) && response.IsSuccessStatusCode)
         {
             var playlist = await response.Content.ReadAsStringAsync(cancellationToken);
-            var rewritten = M3u8Rewrite.Rewrite(playlist, cameraId, _settings.MediaMtxBaseUrl, cookies.Session);
+            var accessToken = QueryTokens.AuthorizedAccessToken(context);
+            var rewritten = M3u8Rewrite.Rewrite(playlist, cameraId, _settings.MediaMtxBaseUrl, cookies.Session, accessToken);
             if (string.IsNullOrEmpty(context.Response.ContentType))
             {
                 context.Response.ContentType = "application/vnd.apple.mpegurl";

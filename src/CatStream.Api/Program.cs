@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Text.Json;
 using CatStream.Api;
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Diagnostics;
@@ -119,19 +120,16 @@ if (settings.CorsOrigins.Count > 0)
     });
 }
 
-builder.Services.AddAuthorization(options =>
+if (settings.EntraJwt.Enabled)
 {
-    if (!settings.Auth.EntraEnabled)
+    var authentication = builder.Services.AddAuthentication();
+    EntraBearer.Add(authentication, settings.EntraJwt);
+    if (settings.Auth.CloudflareEnabled)
     {
-        return;
+        authentication.AddScheme<AuthenticationSchemeOptions, CloudflareAccessHandler>(CloudflareAccessHandler.SchemeName, _ => { });
     }
-
-    options.FallbackPolicy = new AuthorizationPolicyBuilder()
-        .RequireAuthenticatedUser()
-        .Build();
-});
-
-if (settings.Auth.EntraEnabled)
+}
+else if (settings.Auth.EntraEnabled)
 {
     builder.Configuration["AzureAd:Instance"] = "https://login.microsoftonline.com/";
     builder.Configuration["AzureAd:TenantId"] = settings.Auth.TenantId;
@@ -156,15 +154,42 @@ if (settings.Auth.EntraEnabled)
     });
 }
 
+builder.Services.AddAuthorization(options =>
+{
+    if (settings.EntraJwt.Enabled)
+    {
+        var schemes = new List<string> { EntraBearer.Scheme };
+        if (settings.Auth.CloudflareEnabled)
+        {
+            schemes.Add(CloudflareAccessHandler.SchemeName);
+        }
+
+        options.FallbackPolicy = new AuthorizationPolicyBuilder([.. schemes])
+            .RequireAuthenticatedUser()
+            .Build();
+    }
+    else if (settings.Auth.EntraEnabled)
+    {
+        options.FallbackPolicy = new AuthorizationPolicyBuilder()
+            .RequireAuthenticatedUser()
+            .Build();
+    }
+});
+
 builder.WebHost.ConfigureKestrel(options => options.AddServerHeader = false);
 
 var app = builder.Build();
 app.Logger.LogInformation(
-    "auth entra {EntraEnabled} cloudflare {CloudflareEnabled} push {PushEnabled} webpush {WebPushEnabled}",
+    "auth entra {EntraEnabled} entraBearer {EntraBearerEnabled} cloudflare {CloudflareEnabled} push {PushEnabled} webpush {WebPushEnabled}",
     settings.Auth.EntraEnabled,
+    settings.EntraJwt.Enabled,
     settings.Auth.CloudflareEnabled,
     settings.Push.Enabled,
     settings.WebPush.Enabled);
+if (!settings.EntraJwt.Enabled)
+{
+    app.Logger.LogInformation("entra bearer auth disabled");
+}
 
 app.Use(async (context, next) =>
 {
@@ -212,12 +237,12 @@ if (settings.CorsOrigins.Count > 0)
 // browser has to load it before the app can sign in and call /api.
 app.UseCatStreamWeb(settings);
 
-if (settings.Auth.EntraEnabled)
+if (settings.EntraJwt.Enabled || settings.Auth.EntraEnabled)
 {
     app.UseAuthentication();
 }
 
-if (settings.Auth.CloudflareEnabled)
+if (settings.Auth.CloudflareEnabled && !settings.EntraJwt.Enabled)
 {
     app.Use(async (context, next) =>
     {
