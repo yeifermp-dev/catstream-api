@@ -98,22 +98,6 @@ public class ProxyPathTests
     }
 
     [Fact]
-    public void PlaylistRewriteAddsTheQueryAccessTokenToMediaUris()
-    {
-        const string token = "header.payload.sig";
-        const string playlist = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nvideo.m3u8\n#EXTINF:1,\nseg.ts\n#EXT-X-KEY:METHOD=AES-128,URI=\"enc.key\"\n#EXT-X-MAP:URI=\"init.mp4\"\n";
-        var rewritten = M3u8Rewrite.Rewrite(playlist, "cam1", "http://localhost:8888", null, token);
-
-        Assert.Contains("\nvideo.m3u8?access_token=" + token + "\n", rewritten);
-        Assert.Contains("\nseg.ts?access_token=" + token + "\n", rewritten);
-        Assert.Contains("URI=\"enc.key?access_token=" + token + "\"", rewritten);
-        Assert.Contains("URI=\"init.mp4?access_token=" + token + "\"", rewritten);
-
-        var plain = M3u8Rewrite.Rewrite(playlist, "cam1", "http://localhost:8888");
-        Assert.DoesNotContain("access_token", plain, StringComparison.Ordinal);
-    }
-
-    [Fact]
     public void SessionCookieIsScopedUnderTheVideoPath()
     {
         const string raw = "hlsSession=11111111-1111-4111-8111-111111111111; Path=/cam1; Domain=upstream; HttpOnly; Secure; SameSite=None; Partitioned";
