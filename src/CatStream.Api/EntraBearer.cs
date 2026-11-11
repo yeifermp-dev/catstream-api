@@ -118,6 +118,7 @@ public static class EntraBearer
                     if (!string.IsNullOrWhiteSpace(token))
                     {
                         context.Token = token;
+                        context.HttpContext.Items[QueryTokens.AuthorizedItem] = false;
                     }
 
                     return Task.CompletedTask;
@@ -127,6 +128,12 @@ public static class EntraBearer
                     if (!HasScope(context.Principal, settings.RequiredScope))
                     {
                         context.Fail("missing scope");
+                        return Task.CompletedTask;
+                    }
+
+                    if (context.HttpContext.Items[QueryTokens.AuthorizedItem] is false)
+                    {
+                        context.HttpContext.Items[QueryTokens.AuthorizedItem] = true;
                     }
 
                     return Task.CompletedTask;

@@ -91,11 +91,12 @@ public class EntraAuthTests
         upstreamBuilder.WebHost.UseUrls("http://127.0.0.1:0");
         upstreamBuilder.Logging.ClearProviders();
         var upstream = upstreamBuilder.Build();
+        const string playlist = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nvideo.m3u8\n#EXTINF:1,\nseg.ts\n#EXT-X-KEY:METHOD=AES-128,URI=\"enc.key\"\n#EXT-X-MAP:URI=\"init.mp4\"\n";
         upstream.MapGet("/cam1/index.m3u8", (HttpRequest request) =>
         {
             upstreamQuery = request.QueryString.Value;
             upstreamAuthorization = request.Headers.Authorization.ToString();
-            return Results.Text("#EXTM3U\n", "application/vnd.apple.mpegurl");
+            return Results.Text(playlist, "application/vnd.apple.mpegurl");
         });
         await upstream.StartAsync();
         holder.Url = upstream.Urls.Single().TrimEnd('/');
@@ -110,13 +111,26 @@ public class EntraAuthTests
             var snapshot = await client.GetAsync("/api/events/00000000-0000-4000-8000-0000000000aa/snapshot?access_token=" + Uri.EscapeDataString(token));
             Assert.Equal(HttpStatusCode.ServiceUnavailable, snapshot.StatusCode);
 
-            var video = await client.GetAsync("/api/video/cam1/index.m3u8?access_token=" + Uri.EscapeDataString(token) + "&session=abc");
+            var encoded = Uri.EscapeDataString(token);
+            var video = await client.GetAsync("/api/video/cam1/index.m3u8?access_token=" + encoded + "&session=abc");
             Assert.Equal(HttpStatusCode.OK, video.StatusCode);
+            var body = await video.Content.ReadAsStringAsync();
+            Assert.Contains("video.m3u8?access_token=" + encoded, body, StringComparison.Ordinal);
+            Assert.Contains("seg.ts?access_token=" + encoded, body, StringComparison.Ordinal);
+            Assert.Contains("URI=\"enc.key?access_token=" + encoded + "\"", body, StringComparison.Ordinal);
+            Assert.Contains("URI=\"init.mp4?access_token=" + encoded + "\"", body, StringComparison.Ordinal);
             Assert.NotNull(upstreamQuery);
             Assert.DoesNotContain(token, upstreamQuery, StringComparison.Ordinal);
             Assert.DoesNotContain("access_token", upstreamQuery, StringComparison.Ordinal);
             Assert.Contains("session=abc", upstreamQuery, StringComparison.Ordinal);
             Assert.True(string.IsNullOrEmpty(upstreamAuthorization));
+
+            var header = new HttpRequestMessage(HttpMethod.Get, "/api/video/cam1/index.m3u8?access_token=" + encoded);
+            header.Headers.TryAddWithoutValidation("Authorization", "Bearer " + token);
+            var headerResponse = await client.SendAsync(header);
+            Assert.Equal(HttpStatusCode.OK, headerResponse.StatusCode);
+            var headerBody = await headerResponse.Content.ReadAsStringAsync();
+            Assert.DoesNotContain("access_token", headerBody, StringComparison.Ordinal);
             Assert.DoesNotContain(logs, line => line.Contains(token, StringComparison.Ordinal));
         }
         finally

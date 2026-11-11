@@ -3,6 +3,7 @@ namespace CatStream.Api;
 public static class QueryTokens
 {
     public const string AccessToken = "access_token";
+    public const string AuthorizedItem = "CatStream.QueryAccessToken";
 
     public static bool AllowsAccessToken(PathString path)
     {
@@ -59,5 +60,21 @@ public static class QueryTokens
         }
 
         return kept.Count == 0 ? "" : "?" + string.Join('&', kept);
+    }
+
+    public static string? AuthorizedAccessToken(HttpContext context)
+    {
+        if (context.Items[AuthorizedItem] is not true)
+        {
+            return null;
+        }
+
+        if (!context.Request.Query.TryGetValue(AccessToken, out var values) || values.Count != 1)
+        {
+            return null;
+        }
+
+        var token = values.ToString();
+        return string.IsNullOrWhiteSpace(token) ? null : token;
     }
 }

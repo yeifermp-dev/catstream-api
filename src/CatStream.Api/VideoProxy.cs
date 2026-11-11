@@ -124,7 +124,8 @@ public sealed class VideoProxy
         if (IsPlaylist(relative, response.Content.Headers.ContentType?.MediaType) && response.IsSuccessStatusCode)
         {
             var playlist = await response.Content.ReadAsStringAsync(cancellationToken);
-            var rewritten = M3u8Rewrite.Rewrite(playlist, cameraId, _settings.MediaMtxBaseUrl, cookies.Session);
+            var accessToken = QueryTokens.AuthorizedAccessToken(context);
+            var rewritten = M3u8Rewrite.Rewrite(playlist, cameraId, _settings.MediaMtxBaseUrl, cookies.Session, accessToken);
             if (string.IsNullOrEmpty(context.Response.ContentType))
             {
                 context.Response.ContentType = "application/vnd.apple.mpegurl";

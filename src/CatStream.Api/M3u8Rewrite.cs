@@ -4,7 +4,7 @@ namespace CatStream.Api;
 
 public static partial class M3u8Rewrite
 {
-    public static string Rewrite(string playlist, string cameraId, string mediaMtxBaseUrl, string? sessionId = null)
+    public static string Rewrite(string playlist, string cameraId, string mediaMtxBaseUrl, string? sessionId = null, string? accessToken = null)
     {
         var normalized = playlist.Replace("\r\n", "\n", StringComparison.Ordinal);
         var trailingNewline = normalized.EndsWith('\n');
@@ -21,13 +21,13 @@ public static partial class M3u8Rewrite
             {
                 lines[i] = UriAttribute().Replace(line, match =>
                 {
-                    var rewritten = ApplySession(ToProxyRelative(match.Groups[1].Value, cameraId, mediaMtxBaseUrl), sessionId);
+                    var rewritten = ApplyAccessToken(ApplySession(ToProxyRelative(match.Groups[1].Value, cameraId, mediaMtxBaseUrl), sessionId), accessToken);
                     return "URI=\"" + rewritten + "\"";
                 });
                 continue;
             }
 
-            lines[i] = ApplySession(ToProxyRelative(line.Trim(), cameraId, mediaMtxBaseUrl), sessionId);
+            lines[i] = ApplyAccessToken(ApplySession(ToProxyRelative(line.Trim(), cameraId, mediaMtxBaseUrl), sessionId), accessToken);
         }
 
         var rewrittenPlaylist = string.Join('\n', lines);
@@ -102,6 +102,43 @@ public static partial class M3u8Rewrite
         var fragment = hash >= 0 ? value[hash..] : "";
         var joiner = withoutHash.Contains('?') ? "&" : "?";
         return withoutHash + joiner + "session=" + Uri.EscapeDataString(sessionId) + fragment;
+    }
+
+    private static string ApplyAccessToken(string value, string? accessToken)
+    {
+        if (string.IsNullOrEmpty(accessToken) || value.Length == 0 || value.StartsWith('#'))
+        {
+            return value;
+        }
+
+        if (!IsSafeAccessToken(accessToken) || QueryHasKey(value, "access_token"))
+        {
+            return value;
+        }
+
+        var hash = value.IndexOf('#');
+        var withoutHash = hash >= 0 ? value[..hash] : value;
+        var fragment = hash >= 0 ? value[hash..] : "";
+        var joiner = withoutHash.Contains('?') ? "&" : "?";
+        return withoutHash + joiner + "access_token=" + Uri.EscapeDataString(accessToken) + fragment;
+    }
+
+    private static bool IsSafeAccessToken(string value)
+    {
+        if (value.Length is 0 or > 8192)
+        {
+            return false;
+        }
+
+        foreach (var c in value)
+        {
+            if (char.IsControl(c) || c is '"' or '\'' or ' ' or '#' or '&' or '?' or '\\')
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static bool QueryHasKey(string value, string key)
