@@ -59,7 +59,13 @@ public static class EntraBearer
             return false;
         }
 
-        var required = string.IsNullOrWhiteSpace(scope) ? EntraJwtSettings.DefaultScope : scope.Trim();
+        var required = string.IsNullOrWhiteSpace(scope) ? EntraJwtSettings.DefaultScope : scope.Trim().TrimEnd('/');
+        var slash = required.LastIndexOf('/');
+        if (slash >= 0)
+        {
+            required = required[(slash + 1)..];
+        }
+
         if (required.Length == 0 || required.Contains(' ') || required.Any(char.IsControl))
         {
             return false;

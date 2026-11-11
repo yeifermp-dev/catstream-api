@@ -204,7 +204,7 @@ ingress:
 
 ## Entra bearer or Cloudflare Access
 
-GitHub Actions variables `ENTRA_TENANT_ID`, `ENTRA_API_AUDIENCE`, and `ENTRA_API_SCOPE` are written into the service environment as `CATSTREAM_ENTRA_TENANT_ID`, `CATSTREAM_ENTRA_API_AUDIENCE`, and `CATSTREAM_ENTRA_REQUIRED_SCOPE`. `ENTRA_SPA_CLIENT_ID` is for the web client. This process does not read it. `CATSTREAM_ENTRA_REQUIRED_SCOPE` defaults to `CatStream.Access` when it is unset. `CatStream__EntraTenantId`, `CatStream__EntraApiAudience`, and `CatStream__EntraRequiredScope` are the lower-priority aliases.
+GitHub Actions variables `ENTRA_TENANT_ID`, `ENTRA_API_AUDIENCE`, and `ENTRA_API_SCOPE` are written into the service environment as `CATSTREAM_ENTRA_TENANT_ID`, `CATSTREAM_ENTRA_API_AUDIENCE`, and `CATSTREAM_ENTRA_REQUIRED_SCOPE`. `ENTRA_SPA_CLIENT_ID` is for the web client. This process does not read it. `CATSTREAM_ENTRA_REQUIRED_SCOPE` defaults to `CatStream.Access` when it is unset. A full scope URI is reduced to the part after the last `/` before it is compared with the token `scp` claim, which carries only that short name. `CatStream__EntraTenantId`, `CatStream__EntraApiAudience`, and `CatStream__EntraRequiredScope` are the lower-priority aliases.
 
 If the tenant id or the audience is empty, or the tenant id is not a UUID, bearer auth stays off. Startup logs one information line, `entra bearer auth disabled`, and the process still starts. The older `AZURE_TENANT_ID` mode and the Cloudflare Access check are unchanged in that case.
 

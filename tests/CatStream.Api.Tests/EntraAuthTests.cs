@@ -31,6 +31,8 @@ public class EntraAuthTests
         Assert.True(EntraBearer.TryEnable(Tenant, Audience, null, out var settings));
         Assert.Equal(EntraJwtSettings.DefaultScope, settings.RequiredScope);
         Assert.Equal(ApiId, settings.ApiClientId);
+        Assert.True(EntraBearer.TryEnable(Tenant, Audience, Audience + "/CatStream.Access", out var fullScope));
+        Assert.Equal("CatStream.Access", fullScope.RequiredScope);
         Assert.Equal(Issuer, EntraBearer.Authority(settings));
         Assert.False(EntraBearer.TryEnable(Tenant, null, null, out _));
         Assert.False(EntraBearer.TryEnable("not-a-guid", Audience, null, out _));
@@ -76,6 +78,17 @@ public class EntraAuthTests
         Assert.Equal(HttpStatusCode.Unauthorized, (await SendBearer(client, "/api/labels", Token(rsa, Audience, Issuer, "CatStream.Access", expires: DateTime.UtcNow.AddHours(-3)))).StatusCode);
 
         Assert.DoesNotContain(logs, line => line.Contains(valid, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task FullScopeUriAcceptsTheShortScpName()
+    {
+        using var rsa = RSA.Create(2048);
+        var logs = new List<string>();
+        await using var factory = Factory(rsa, logs, ("CATSTREAM_ENTRA_REQUIRED_SCOPE", Audience + "/CatStream.Access"));
+        using var client = factory.CreateClient();
+        var response = await SendBearer(client, "/api/labels", Token(rsa, Audience, Issuer, "CatStream.Access"));
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
     }
 
     [Fact]
