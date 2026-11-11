@@ -29,7 +29,8 @@ public sealed class VideoProxy
             return;
         }
 
-        if (!ProxyPath.TryCreateUpstream(_settings.MediaMtxBaseUrl, cameraId, relative, context.Request.QueryString.Value, out var upstream))
+        var query = QueryTokens.WithoutAccessToken(context.Request.QueryString.Value);
+        if (!ProxyPath.TryCreateUpstream(_settings.MediaMtxBaseUrl, cameraId, relative, query, out var upstream))
         {
             context.Response.StatusCode = StatusCodes.Status400BadRequest;
             await context.Response.WriteAsJsonAsync(new { error = "invalid path" }, cancellationToken);
