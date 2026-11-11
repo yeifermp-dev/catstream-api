@@ -556,6 +556,9 @@ public class EventCorrectionTests
             DO $$
             BEGIN
               IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'api_role') THEN
+                IF to_regclass('public.events') IS NOT NULL THEN
+                  EXECUTE 'REVOKE ALL PRIVILEGES ON TABLE public.events FROM api_role';
+                END IF;
                 IF to_regclass('public.event_corrections') IS NOT NULL THEN
                   EXECUTE 'REVOKE ALL PRIVILEGES ON TABLE public.event_corrections FROM api_role';
                   EXECUTE 'REVOKE ALL PRIVILEGES ON SEQUENCE public.event_corrections_id_seq FROM api_role';

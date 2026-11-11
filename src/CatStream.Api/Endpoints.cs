@@ -254,6 +254,71 @@ public static class Endpoints
             }
         });
 
+        api.MapDelete("/events/{id}", async (
+            string id,
+            StreamCatalog catalog,
+            CatStreamSettings settings,
+            ILoggerFactory loggerFactory,
+            CancellationToken cancellationToken) =>
+        {
+            if (!Guid.TryParse(id, out var eventId))
+            {
+                return Results.BadRequest(new { error = "id must be a uuid" });
+            }
+
+            if (!catalog.HasDatabase)
+            {
+                return DatabaseUnavailable();
+            }
+
+            try
+            {
+                var deleted = await catalog.DeleteEventAsync(eventId, cancellationToken);
+                if (deleted.Deleted == 0)
+                {
+                    return Results.NotFound();
+                }
+
+                RemoveSnapshots(settings.SnapshotDir, deleted.SnapshotPaths, loggerFactory);
+                return Results.NoContent();
+            }
+            catch (NpgsqlException ex)
+            {
+                loggerFactory.CreateLogger("CatStream.Events").LogWarning(ex, "event delete failed");
+                return DatabaseUnavailable();
+            }
+        });
+
+        api.MapDelete("/events", async (
+            HttpRequest request,
+            StreamCatalog catalog,
+            CatStreamSettings settings,
+            ILoggerFactory loggerFactory,
+            CancellationToken cancellationToken) =>
+        {
+            if (!string.Equals(request.Query["confirm"].ToString(), "all", StringComparison.Ordinal))
+            {
+                return Results.BadRequest(new { error = "confirm=all is required" });
+            }
+
+            if (!catalog.HasDatabase)
+            {
+                return DatabaseUnavailable();
+            }
+
+            try
+            {
+                var deleted = await catalog.DeleteAllEventsAsync(cancellationToken);
+                RemoveSnapshots(settings.SnapshotDir, deleted.SnapshotPaths, loggerFactory);
+                return Results.Ok(new { deleted = deleted.Deleted });
+            }
+            catch (NpgsqlException ex)
+            {
+                loggerFactory.CreateLogger("CatStream.Events").LogWarning(ex, "event delete failed");
+                return DatabaseUnavailable();
+            }
+        });
+
         api.MapGet("/labels", (CatStreamSettings settings, ILoggerFactory loggerFactory) =>
         {
             var loaded = LabelCatalog.Load(settings.LabelsPath);
@@ -344,6 +409,35 @@ public static class Endpoints
 
         limit = parsed;
         return true;
+    }
+
+    private static void RemoveSnapshots(string snapshotDir, IReadOnlyList<string> paths, ILoggerFactory loggerFactory)
+    {
+        var denied = 0;
+        var rejected = 0;
+        foreach (var path in paths)
+        {
+            var status = SnapshotFiles.Remove(snapshotDir, path);
+            if (status == SnapshotFiles.OpenStatus.Denied)
+            {
+                denied++;
+            }
+            else if (status == SnapshotFiles.OpenStatus.Rejected)
+            {
+                rejected++;
+            }
+        }
+
+        var logger = loggerFactory.CreateLogger("CatStream.Snapshot");
+        if (denied > 0)
+        {
+            logger.LogWarning("snapshot delete was not permitted for {Count} file(s)", denied);
+        }
+
+        if (rejected > 0)
+        {
+            logger.LogWarning("snapshot delete skipped {Count} path(s) outside the snapshot directory", rejected);
+        }
     }
 
     private static IResult LabelsUnavailable(ILoggerFactory loggerFactory, LabelCatalog.LoadResult loaded)
