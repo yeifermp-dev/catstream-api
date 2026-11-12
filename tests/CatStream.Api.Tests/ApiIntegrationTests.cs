@@ -2,6 +2,9 @@ using System.Net;
 using System.Text.Json;
 using CatStream.Api;
 using Dapper;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.IdentityModel.Protocols;
+using Microsoft.IdentityModel.Protocols.OpenIdConnect;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
@@ -664,6 +667,10 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
     private readonly HttpMessageHandler? _cloudflareHandler;
     private readonly List<string>? _warnings;
 
+    public HttpMessageHandler? EntraMetadata { get; set; }
+
+    public List<string>? InformationLogs { get; set; }
+
     public ApiFactory(Dictionary<string, string?> settings, HttpMessageHandler? cloudflareHandler = null, List<string>? warnings = null)
     {
         _settings = settings;
@@ -683,7 +690,9 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
 
         var cloudflareHandler = _cloudflareHandler;
         var warnings = _warnings;
-        if (cloudflareHandler is null && warnings is null)
+        var entraMetadata = EntraMetadata;
+        var information = InformationLogs;
+        if (cloudflareHandler is null && warnings is null && entraMetadata is null && information is null)
         {
             return;
         }
@@ -700,11 +709,81 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
                     sp.GetRequiredService<ILogger<CloudflareAccessValidator>>()));
             }
 
+            if (entraMetadata is not null)
+            {
+                services.PostConfigure<JwtBearerOptions>(EntraBearer.Scheme, options =>
+                {
+                    options.BackchannelHttpHandler = entraMetadata;
+                    var httpClient = new HttpClient(entraMetadata, disposeHandler: false);
+                    options.ConfigurationManager = new ConfigurationManager<OpenIdConnectConfiguration>(
+                        options.MetadataAddress ?? "",
+                        new OpenIdConnectConfigurationRetriever(),
+                        new HttpDocumentRetriever(httpClient) { RequireHttps = options.RequireHttpsMetadata });
+                });
+            }
+
             if (warnings is not null)
             {
                 services.AddSingleton<ILoggerProvider>(new WarningLoggerProvider(warnings));
             }
+
+            if (information is not null)
+            {
+                services.AddSingleton<ILoggerProvider>(new InformationLoggerProvider(information));
+            }
         });
+    }
+
+    private sealed class InformationLoggerProvider : ILoggerProvider
+    {
+        private readonly List<string> _lines;
+
+        public InformationLoggerProvider(List<string> lines)
+        {
+            _lines = lines;
+        }
+
+        public ILogger CreateLogger(string categoryName)
+        {
+            return new InformationLogger(_lines);
+        }
+
+        public void Dispose()
+        {
+        }
+
+        private sealed class InformationLogger : ILogger
+        {
+            private readonly List<string> _lines;
+
+            public InformationLogger(List<string> lines)
+            {
+                _lines = lines;
+            }
+
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull
+            {
+                return null;
+            }
+
+            public bool IsEnabled(LogLevel logLevel)
+            {
+                return logLevel >= LogLevel.Information;
+            }
+
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+            {
+                if (logLevel < LogLevel.Information)
+                {
+                    return;
+                }
+
+                lock (_lines)
+                {
+                    _lines.Add(formatter(state, exception));
+                }
+            }
+        }
     }
 
     private sealed class WarningLoggerProvider : ILoggerProvider
