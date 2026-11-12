@@ -20,6 +20,12 @@ CREATE TABLE IF NOT EXISTS event_corrections (
     CONSTRAINT event_corrections_label_status_check CHECK ((status = 'labeled') = (label IS NOT NULL))
 );
 
+CREATE INDEX IF NOT EXISTS event_corrections_event_id_idx
+    ON event_corrections (event_id);
+
+CREATE INDEX IF NOT EXISTS event_corrections_updated_at_idx
+    ON event_corrections (updated_at);
+
 DO $$
 DECLARE
     api_name text := 'api_role';

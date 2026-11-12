@@ -201,6 +201,11 @@ if (settings.EntraJwt.Enabled && !settings.Auth.CloudflareEnabled)
         "entra bearer is on but cloudflare access is not configured; set CATSTREAM_CF_ACCESS_TEAM and CATSTREAM_CF_ACCESS_AUD");
 }
 
+if (settings.ConnectionString is not null)
+{
+    await PushSchema.EnsureCorrectionsAsync(app.Services.GetRequiredService<NpgsqlDataSource>(), app.Logger);
+}
+
 app.Use(async (context, next) =>
 {
     var started = Stopwatch.GetTimestamp();

@@ -17,6 +17,33 @@ public static class PushSchema
         await ExecuteAsync(dataSource, ReadEventDeleteSql(), cancellationToken);
     }
 
+    public static async Task EnsureCorrectionsAsync(NpgsqlDataSource dataSource, ILogger logger, CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
+            await using var exists = new NpgsqlCommand("SELECT to_regclass('public.event_corrections') IS NOT NULL", connection);
+            if (await exists.ExecuteScalarAsync(cancellationToken) is true)
+            {
+                return;
+            }
+
+            await using var command = new NpgsqlCommand(ReadCorrectionSql(), connection);
+            await command.ExecuteNonQueryAsync(cancellationToken);
+            logger.LogInformation("created event_corrections");
+        }
+        catch (PostgresException ex)
+        {
+            logger.LogError(
+                "event_corrections is missing and was not created (SQLSTATE {SqlState})",
+                ex.SqlState);
+        }
+        catch (Exception)
+        {
+            logger.LogError("event_corrections was not created");
+        }
+    }
+
     public static string ReadSql()
     {
         return ReadNamed("002_push.sql");

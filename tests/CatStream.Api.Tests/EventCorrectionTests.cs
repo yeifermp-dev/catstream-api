@@ -33,6 +33,8 @@ public class EventCorrectionTests
         Assert.Contains("event_id uuid NOT NULL UNIQUE REFERENCES events (id) ON DELETE CASCADE", sql, StringComparison.Ordinal);
         Assert.Contains("status IN ('labeled', 'skip', 'unclear')", sql, StringComparison.Ordinal);
         Assert.Contains("(status = 'labeled') = (label IS NOT NULL)", sql, StringComparison.Ordinal);
+        Assert.Contains("CREATE INDEX IF NOT EXISTS event_corrections_event_id_idx", sql, StringComparison.Ordinal);
+        Assert.Contains("CREATE INDEX IF NOT EXISTS event_corrections_updated_at_idx", sql, StringComparison.Ordinal);
 
         await _postgres.ResetAsync();
         await using var connection = Open();
@@ -427,23 +429,29 @@ public class EventCorrectionTests
     }
 
     [Fact]
-    public async Task MissingCorrectionTableLeavesReadsWorking()
+    public async Task StartupCreatesMissingCorrectionTableAndPutSucceeds()
     {
         await _postgres.ResetAsync();
         await SeedAsync();
         await using (var connection = Open())
         {
             await connection.ExecuteAsync("DROP TABLE event_corrections");
+            Assert.False(await connection.ExecuteScalarAsync<bool>("SELECT to_regclass('public.event_corrections') IS NOT NULL"));
         }
 
         try
         {
-            await using var factory = Factory();
+            await using var factory = Factory(("CATSTREAM_MIGRATE", "false"));
             using var client = factory.CreateClient();
             var detail = await ReadAsync(await client.GetAsync("/api/events/" + EventId));
             Assert.Equal(JsonValueKind.Null, detail.GetProperty("correction").ValueKind);
-            var rejected = await client.PutAsJsonAsync("/api/events/" + EventId + "/correction", new { status = "skip" });
-            Assert.Equal(HttpStatusCode.ServiceUnavailable, rejected.StatusCode);
+            var created = await client.PutAsJsonAsync("/api/events/" + EventId + "/correction", new { status = "skip" });
+            Assert.Equal(HttpStatusCode.OK, created.StatusCode);
+            Assert.Equal("skip", (await ReadAsync(created)).GetProperty("status").GetString());
+            await using var check = Open();
+            Assert.Equal("skip", await check.ExecuteScalarAsync<string>(
+                "SELECT status FROM event_corrections WHERE event_id = @Id",
+                new { Id = Guid.Parse(EventId) }));
         }
         finally
         {

@@ -286,11 +286,21 @@ Environment=CATSTREAM_LABELS_PATH=<LABELS_PATH>
 
 Reload systemd and restart the service after adding it. Omit `CATSTREAM_SNAPSHOT_DIR` to use the default above.
 
-Corrections are stored by `src/CatStream.Api/Migrations/003_event_corrections.sql`. The migrate command applies `002_push.sql`, then this file, then `004_web_push.sql`, then `005_event_delete.sql`. It is safe to run again. `events.id` is `uuid`, and `event_corrections.event_id` is that same `uuid`. `GET /api/events/{id}`, `DELETE /api/events/{id}`, the snapshot route, and the correction route accept it. Deleting an event deletes its correction through `ON DELETE CASCADE`. `DELETE /api/events?confirm=all` runs in one transaction.
+Corrections are stored by `src/CatStream.Api/Migrations/003_event_corrections.sql`. Startup applies that file when `event_corrections` is absent and `DATABASE_URL` is set, including when `CATSTREAM_MIGRATE` is false. The statement is `CREATE TABLE IF NOT EXISTS` plus `CREATE INDEX IF NOT EXISTS`, with a foreign key to `events (id)`. It is safe to run again. If the database role cannot create the table, startup logs `event_corrections is missing and was not created` with the SQLSTATE and does not stop. `PUT /api/events/{id}/correction` then returns HTTP 503 `{ "error": "event_corrections is unavailable" }`.
+
+To create it immediately, replace `<EVENTS_OWNER>`, `<API_ROLE>`, and `<WORKER_ROLE>` in `db/manual/create_event_corrections.sql`, then run:
+
+```bash
+psql 'postgres://<DB_USER>:<DB_PASSWORD>@127.0.0.1:5432/<DB_NAME>' -v ON_ERROR_STOP=1 -f db/manual/create_event_corrections.sql
+```
+
+`<EVENTS_OWNER>` is the role that owns `events` (the role that applies the vision worker migrations). That role should own `event_corrections`. `<API_ROLE>` needs `SELECT`, `INSERT`, and `UPDATE` on the table and `USAGE` on `event_corrections_id_seq`. `<WORKER_ROLE>` needs `SELECT` only. The worker reads corrections and does not write them.
+
+The migrate command still applies `002_push.sql`, then this file, then `004_web_push.sql`, then `005_event_delete.sql`. It is safe to run again. `events.id` is `uuid`, and `event_corrections.event_id` is that same `uuid`. `GET /api/events/{id}`, `DELETE /api/events/{id}`, the snapshot route, and the correction route accept it. Deleting an event deletes its correction through `ON DELETE CASCADE`. `DELETE /api/events?confirm=all` runs in one transaction.
 
 The worker migration `003_event_snapshots.sql` adds `events.snapshot_path text` (relative to the snapshot directory), `events.predicted_label text`, and `events.snapshot_confidence real`. This service does not create those columns. When any of them is absent, event reads still succeed, `hasSnapshot` is false, and the snapshot route returns HTTP 404. The worker migration does not grant on `event_corrections`.
 
-The role that runs this migration owns `event_corrections`. The migration also applies the grants below when roles named `api_role` and `worker_role` already exist. For any other role name, run:
+The role that runs startup or the migrate command owns `event_corrections`. `db/manual/create_event_corrections.sql` sets the owner to the role that owns `events`. The migration also applies the grants below when roles named `api_role` and `worker_role` already exist. For any other role name, run:
 
 ```sql
 GRANT SELECT, INSERT, UPDATE ON event_corrections TO <API_ROLE>;
