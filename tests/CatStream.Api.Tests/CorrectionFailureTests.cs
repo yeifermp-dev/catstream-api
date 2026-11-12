@@ -132,30 +132,72 @@ public class CorrectionFailureTests
     }
 
     [Fact]
-    public async Task MissingCorrectionTableNamesTheRelation()
+    public async Task MissingCreatePrivilegeLogsTheTableAndPutReturns503()
     {
         await _postgres.ResetAsync();
         await SeedAsync();
-        await using (var connection = Open())
+        var source = new NpgsqlConnectionStringBuilder(_postgres.ConnectionString)
         {
-            await connection.ExecuteAsync("DROP TABLE event_corrections");
+            Username = "correction_reader",
+            Password = "placeholder",
+        };
+        var restoredPublicCreate = false;
+        await using (var admin = Open())
+        {
+            await admin.ExecuteAsync("DROP TABLE event_corrections");
+            await admin.ExecuteAsync(
+                """
+                DROP ROLE IF EXISTS correction_reader;
+                CREATE ROLE correction_reader LOGIN PASSWORD 'placeholder';
+                GRANT USAGE ON SCHEMA public TO correction_reader;
+                GRANT SELECT ON TABLE public.events TO correction_reader;
+                REVOKE CREATE ON SCHEMA public FROM correction_reader;
+                """);
+            restoredPublicCreate = await admin.ExecuteScalarAsync<bool>(
+                """
+                SELECT n.nspacl IS NULL
+                    OR EXISTS (
+                        SELECT 1
+                        FROM aclexplode(n.nspacl) AS acl
+                        WHERE acl.grantee = 0
+                          AND acl.privilege_type = 'CREATE'
+                    )
+                FROM pg_namespace AS n
+                WHERE n.nspname = 'public'
+                """);
+            if (restoredPublicCreate)
+            {
+                await admin.ExecuteAsync("REVOKE CREATE ON SCHEMA public FROM PUBLIC");
+            }
         }
 
         var warnings = new List<string>();
         try
         {
-            await using var factory = Factory(warnings);
+            await using var factory = Factory(warnings, ("DATABASE_URL", source.ConnectionString), ("CATSTREAM_MIGRATE", "false"));
             using var client = factory.CreateClient();
             var response = await client.PutAsJsonAsync("/api/events/" + EventId + "/correction", new { status = "skip" });
             Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
-            Assert.Equal("database unavailable", (await ReadAsync(response)).GetProperty("error").GetString());
-            var warning = Assert.Single(warnings);
-            Assert.Contains("correction upsert failed:", warning, StringComparison.Ordinal);
-            Assert.Contains("relation missing", warning, StringComparison.Ordinal);
-            Assert.Contains("event_corrections", warning, StringComparison.Ordinal);
+            Assert.Equal("event_corrections is unavailable", (await ReadAsync(response)).GetProperty("error").GetString());
+            Assert.Contains(warnings, line => line.Contains("event_corrections is missing and was not created", StringComparison.Ordinal));
+            Assert.Contains(warnings, line => line.Contains("relation missing event_corrections", StringComparison.Ordinal));
+            Assert.DoesNotContain(warnings, line => line.Contains(source.ConnectionString, StringComparison.Ordinal));
+            Assert.DoesNotContain(warnings, line => line.Contains("placeholder", StringComparison.Ordinal));
         }
         finally
         {
+            await using var admin = Open();
+            if (restoredPublicCreate)
+            {
+                await admin.ExecuteAsync("GRANT CREATE ON SCHEMA public TO PUBLIC");
+            }
+
+            await admin.ExecuteAsync(
+                """
+                REVOKE ALL PRIVILEGES ON TABLE public.events FROM correction_reader;
+                REVOKE ALL PRIVILEGES ON SCHEMA public FROM correction_reader;
+                DROP ROLE IF EXISTS correction_reader;
+                """);
             await using var dataSource = NpgsqlDataSource.Create(_postgres.ConnectionString);
             await PushSchema.ApplyAsync(dataSource);
         }
@@ -218,9 +260,8 @@ public class CorrectionFailureTests
         using var client = factory.CreateClient();
         var response = await client.PutAsJsonAsync("/api/events/" + EventId + "/correction", new { status = "skip" });
         Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
-        var warning = Assert.Single(warnings);
-        Assert.Contains(CorrectionFailures.Unreachable, warning, StringComparison.Ordinal);
-        Assert.DoesNotContain(_postgres.ConnectionString, warning, StringComparison.Ordinal);
+        Assert.Contains(warnings, line => line.Contains(CorrectionFailures.Unreachable, StringComparison.Ordinal));
+        Assert.DoesNotContain(warnings, line => line.Contains(_postgres.ConnectionString, StringComparison.Ordinal));
     }
 
     private async Task SeedAsync()

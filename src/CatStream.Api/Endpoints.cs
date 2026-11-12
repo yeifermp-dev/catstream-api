@@ -250,6 +250,15 @@ public static class Endpoints
 
                 return Results.Ok(new CorrectionResponse(saved.Label, saved.Status, ToOffset(saved.UpdatedAt)));
             }
+            catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.UndefinedTable)
+            {
+                loggerFactory.CreateLogger("CatStream.Corrections").LogWarning(
+                    "correction upsert failed: {Reason}",
+                    CorrectionFailures.Describe(ex));
+                return Results.Json(
+                    new { error = "event_corrections is unavailable" },
+                    statusCode: StatusCodes.Status503ServiceUnavailable);
+            }
             catch (NpgsqlException ex)
             {
                 loggerFactory.CreateLogger("CatStream.Corrections").LogWarning(
