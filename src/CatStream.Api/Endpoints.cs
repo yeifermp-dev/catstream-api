@@ -234,6 +234,9 @@ public static class Endpoints
 
             if (!catalog.HasDatabase)
             {
+                loggerFactory.CreateLogger("CatStream.Corrections").LogWarning(
+                    "correction upsert failed: {Reason}",
+                    CorrectionFailures.NotConfigured);
                 return DatabaseUnavailable();
             }
 
@@ -249,7 +252,9 @@ public static class Endpoints
             }
             catch (NpgsqlException ex)
             {
-                loggerFactory.CreateLogger("CatStream.Corrections").LogWarning(ex, "correction upsert failed");
+                loggerFactory.CreateLogger("CatStream.Corrections").LogWarning(
+                    "correction upsert failed: {Reason}",
+                    CorrectionFailures.Describe(ex));
                 return DatabaseUnavailable();
             }
         });
