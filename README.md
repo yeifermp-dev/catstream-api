@@ -291,7 +291,7 @@ Corrections are stored by `src/CatStream.Api/Migrations/003_event_corrections.sq
 To create it immediately, replace `<EVENTS_OWNER>`, `<API_ROLE>`, and `<WORKER_ROLE>` in `db/manual/create_event_corrections.sql`, then run:
 
 ```bash
-psql 'postgres://<DB_USER>:<DB_PASSWORD>@127.0.0.1:5432/<DB_NAME>' -v ON_ERROR_STOP=1 -f db/manual/create_event_corrections.sql
+psql 'postgres://<DB_USER>:<DB_PASSWORD>@<DB_HOST>:<DB_PORT>/<DB_NAME>' -v ON_ERROR_STOP=1 -f db/manual/create_event_corrections.sql
 ```
 
 `<EVENTS_OWNER>` is the role that owns `events` (the role that applies the vision worker migrations). That role should own `event_corrections`. `<API_ROLE>` needs `SELECT`, `INSERT`, and `UPDATE` on the table and `USAGE` on `event_corrections_id_seq`. `<WORKER_ROLE>` needs `SELECT` only. The worker reads corrections and does not write them.

@@ -6,7 +6,7 @@
 -- <API_ROLE> is the role this API connects as. It inserts and updates corrections.
 -- <WORKER_ROLE> is the vision worker role. It only reads corrections.
 --
--- psql 'postgres://<DB_USER>:<DB_PASSWORD>@127.0.0.1:5432/<DB_NAME>' -v ON_ERROR_STOP=1 -f db/manual/create_event_corrections.sql
+-- psql 'postgres://<DB_USER>:<DB_PASSWORD>@<DB_HOST>:<DB_PORT>/<DB_NAME>' -v ON_ERROR_STOP=1 -f db/manual/create_event_corrections.sql
 
 CREATE TABLE IF NOT EXISTS event_corrections (
     id bigserial PRIMARY KEY,
