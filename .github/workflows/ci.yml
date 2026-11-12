@@ -93,8 +93,10 @@ jobs:
           CATSTREAM_PUSH_POLL_SECONDS: ${{ vars.CATSTREAM_PUSH_POLL_SECONDS }}
           CATSTREAM_PUSH_RECEIPT_DELAY_SECONDS: ${{ vars.CATSTREAM_PUSH_RECEIPT_DELAY_SECONDS }}
           CATSTREAM_CORS_ORIGINS: ${{ vars.CATSTREAM_CORS_ORIGINS }}
-          CATSTREAM_CF_ACCESS_TEAM: ${{ vars.CATSTREAM_CF_ACCESS_TEAM }}
-          CATSTREAM_CF_ACCESS_AUD: ${{ vars.CATSTREAM_CF_ACCESS_AUD }}
+          CF_ACCESS_TEAM_DOMAIN: ${{ vars.CF_ACCESS_TEAM_DOMAIN || '' }}
+          CF_ACCESS_AUD: ${{ vars.CF_ACCESS_AUD || '' }}
+          CATSTREAM_CF_ACCESS_TEAM: ${{ vars.CATSTREAM_CF_ACCESS_TEAM || '' }}
+          CATSTREAM_CF_ACCESS_AUD: ${{ vars.CATSTREAM_CF_ACCESS_AUD || '' }}
           CATSTREAM_ENTRA_TENANT_ID: ${{ vars.ENTRA_TENANT_ID || '' }}
           CATSTREAM_ENTRA_API_AUDIENCE: ${{ vars.ENTRA_API_AUDIENCE || '' }}
           CATSTREAM_ENTRA_REQUIRED_SCOPE: ${{ vars.ENTRA_API_SCOPE || '' }}
@@ -107,12 +109,19 @@ jobs:
             echo 'GitHub secret DATABASE_URL is not set.' >&2
             exit 1
           fi
+          if ! is_blank "${CF_ACCESS_TEAM_DOMAIN:-}" || ! is_blank "${CF_ACCESS_AUD:-}"; then
+            cf_team="${CF_ACCESS_TEAM_DOMAIN:-}"
+            cf_aud="${CF_ACCESS_AUD:-}"
+          else
+            cf_team="${CATSTREAM_CF_ACCESS_TEAM:-}"
+            cf_aud="${CATSTREAM_CF_ACCESS_AUD:-}"
+          fi
           team_set=0
           aud_set=0
-          is_blank "${CATSTREAM_CF_ACCESS_TEAM:-}" || team_set=1
-          is_blank "${CATSTREAM_CF_ACCESS_AUD:-}" || aud_set=1
+          is_blank "${cf_team}" || team_set=1
+          is_blank "${cf_aud}" || aud_set=1
           if (( team_set != aud_set )); then
-            echo 'Set both CATSTREAM_CF_ACCESS_TEAM and CATSTREAM_CF_ACCESS_AUD, or neither.' >&2
+            echo 'Set both CF_ACCESS_TEAM_DOMAIN and CF_ACCESS_AUD, or neither. The older CATSTREAM_CF_ACCESS_TEAM and CATSTREAM_CF_ACCESS_AUD pair is used only when the new pair is blank.' >&2
             exit 1
           fi
 
@@ -178,8 +187,8 @@ jobs:
               append_env CATSTREAM_CORS_ORIGINS "${CATSTREAM_CORS_ORIGINS}"
             fi
             if (( team_set == 1 )); then
-              append_env CATSTREAM_CF_ACCESS_TEAM "${CATSTREAM_CF_ACCESS_TEAM}"
-              append_env CATSTREAM_CF_ACCESS_AUD "${CATSTREAM_CF_ACCESS_AUD}"
+              append_env CATSTREAM_CF_ACCESS_TEAM "${cf_team}"
+              append_env CATSTREAM_CF_ACCESS_AUD "${cf_aud}"
             fi
             if ! is_blank "${CATSTREAM_ENTRA_TENANT_ID:-}"; then
               append_env CATSTREAM_ENTRA_TENANT_ID "${CATSTREAM_ENTRA_TENANT_ID}"

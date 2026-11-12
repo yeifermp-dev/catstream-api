@@ -129,10 +129,16 @@ public static class EntraBearer
 
                     return Task.CompletedTask;
                 },
+                OnAuthenticationFailed = context =>
+                {
+                    ApiAuth.SetReason(context.HttpContext, ApiAuth.ReasonFor(context.Exception));
+                    return Task.CompletedTask;
+                },
                 OnTokenValidated = context =>
                 {
                     if (!HasScope(context.Principal, settings.RequiredScope))
                     {
+                        ApiAuth.SetReason(context.HttpContext, "missing scope");
                         context.Fail("missing scope");
                         return Task.CompletedTask;
                     }
@@ -147,13 +153,15 @@ public static class EntraBearer
                 OnChallenge = async context =>
                 {
                     context.HandleResponse();
-                    if (context.Response.HasStarted || context.Response.StatusCode == StatusCodes.Status401Unauthorized)
+                    if (context.HttpContext.Items[ApiAuth.ReasonItem] is not string)
                     {
-                        return;
+                        var hasHeader = context.Request.Headers.ContainsKey("Authorization");
+                        ApiAuth.SetReason(context.HttpContext, hasHeader ? "invalid token" : "no header");
                     }
 
-                    context.Response.StatusCode = StatusCodes.Status401Unauthorized;
-                    await context.Response.WriteAsJsonAsync(new { error = "unauthorized" }, context.HttpContext.RequestAborted);
+                    await ApiAuth.WriteUnauthorizedAsync(
+                        context.HttpContext,
+                        context.HttpContext.RequestServices.GetRequiredService<ILoggerFactory>());
                 },
             };
         });

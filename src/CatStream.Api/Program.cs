@@ -143,8 +143,12 @@ else if (settings.Auth.EntraEnabled)
         options.Events.OnChallenge = async context =>
         {
             context.HandleResponse();
-            context.Response.StatusCode = StatusCodes.Status401Unauthorized;
-            await context.Response.WriteAsJsonAsync(new { error = "unauthorized" });
+            if (context.HttpContext.Items[ApiAuth.ReasonItem] is not string)
+            {
+                ApiAuth.SetReason(context.HttpContext, context.Request.Headers.ContainsKey("Authorization") ? "invalid token" : "no header");
+            }
+
+            await ApiAuth.WriteUnauthorizedAsync(context.HttpContext, context.HttpContext.RequestServices.GetRequiredService<ILoggerFactory>());
         };
         options.Events.OnForbidden = async context =>
         {
@@ -180,15 +184,21 @@ builder.WebHost.ConfigureKestrel(options => options.AddServerHeader = false);
 
 var app = builder.Build();
 app.Logger.LogInformation(
-    "auth entra {EntraEnabled} entraBearer {EntraBearerEnabled} cloudflare {CloudflareEnabled} push {PushEnabled} webpush {WebPushEnabled}",
-    settings.Auth.EntraEnabled,
-    settings.EntraJwt.Enabled,
-    settings.Auth.CloudflareEnabled,
-    settings.Push.Enabled,
-    settings.WebPush.Enabled);
+    "auth modes: entra bearer {EntraBearer}, cloudflare access {CloudflareAccess}, legacy entra {LegacyEntra}, push {Push}, webpush {WebPush}",
+    settings.EntraJwt.Enabled ? "on" : "off",
+    settings.Auth.CloudflareEnabled ? "on" : "off",
+    settings.Auth.EntraEnabled ? "on" : "off",
+    settings.Push.Enabled ? "on" : "off",
+    settings.WebPush.Enabled ? "on" : "off");
 if (!settings.EntraJwt.Enabled)
 {
     app.Logger.LogInformation("entra bearer auth disabled");
+}
+
+if (settings.EntraJwt.Enabled && !settings.Auth.CloudflareEnabled)
+{
+    app.Logger.LogWarning(
+        "entra bearer is on but cloudflare access is not configured; set CATSTREAM_CF_ACCESS_TEAM and CATSTREAM_CF_ACCESS_AUD");
 }
 
 app.Use(async (context, next) =>
@@ -256,8 +266,8 @@ if (settings.Auth.CloudflareEnabled && !settings.EntraJwt.Enabled)
         var token = AccessToken.Read(context.Request.Headers);
         if (!await validator.IsValidAsync(token, context.RequestAborted))
         {
-            context.Response.StatusCode = StatusCodes.Status401Unauthorized;
-            await context.Response.WriteAsJsonAsync(new { error = "unauthorized" });
+            ApiAuth.SetReason(context, string.IsNullOrWhiteSpace(token) ? "no header" : "invalid token");
+            await ApiAuth.WriteUnauthorizedAsync(context, context.RequestServices.GetRequiredService<ILoggerFactory>());
             return;
         }
 

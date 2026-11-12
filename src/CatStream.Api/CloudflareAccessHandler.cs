@@ -46,12 +46,12 @@ public sealed class CloudflareAccessHandler : AuthenticationHandler<Authenticati
 
     protected override Task HandleChallengeAsync(AuthenticationProperties properties)
     {
-        if (!Response.HasStarted && Response.StatusCode != StatusCodes.Status401Unauthorized)
+        if (Context.Items[ApiAuth.ReasonItem] is not string)
         {
-            Response.StatusCode = StatusCodes.Status401Unauthorized;
-            return Response.WriteAsJsonAsync(new { error = "unauthorized" }, Context.RequestAborted);
+            var token = AccessToken.Read(Request.Headers);
+            ApiAuth.SetReason(Context, string.IsNullOrWhiteSpace(token) ? "no header" : "invalid token");
         }
 
-        return Task.CompletedTask;
+        return ApiAuth.WriteUnauthorizedAsync(Context, Context.RequestServices.GetRequiredService<ILoggerFactory>());
     }
 }
