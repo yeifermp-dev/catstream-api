@@ -63,17 +63,31 @@ public class EntraAuthTests
         using var client = factory.CreateClient();
 
         Assert.NotEqual(HttpStatusCode.Unauthorized, (await client.GetAsync("/health")).StatusCode);
-        Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync("/api/labels")).StatusCode);
+        var anonymous = await client.GetAsync("/api/labels");
+        Assert.Equal(HttpStatusCode.Unauthorized, anonymous.StatusCode);
+        Assert.Contains("Bearer", anonymous.Headers.WwwAuthenticate.ToString(), StringComparison.Ordinal);
+        Assert.Contains(logs, line => line.Contains("api auth rejected: no header", StringComparison.Ordinal));
+        Assert.Contains(logs, line => line.Contains("auth modes: entra bearer on, cloudflare access off", StringComparison.Ordinal));
+        Assert.Contains(logs, line => line.Contains("set CATSTREAM_CF_ACCESS_TEAM and CATSTREAM_CF_ACCESS_AUD", StringComparison.Ordinal));
 
         var valid = Token(rsa, Audience, Issuer, "CatStream.Access");
         Assert.Equal(HttpStatusCode.ServiceUnavailable, (await SendBearer(client, "/api/labels", valid)).StatusCode);
         Assert.Equal(HttpStatusCode.ServiceUnavailable, (await SendBearer(client, "/api/events", Token(rsa, Audience, Issuer, "Other.Read CatStream.Access"))).StatusCode);
         Assert.Equal(HttpStatusCode.ServiceUnavailable, (await SendBearer(client, "/api/events", Token(rsa, ApiId, Issuer, "CatStream.Access"))).StatusCode);
 
-        Assert.Equal(HttpStatusCode.Unauthorized, (await SendBearer(client, "/api/labels", Token(rsa, "api://00000000-0000-0000-0000-000000000009", Issuer, "CatStream.Access"))).StatusCode);
+        var wrongAudienceToken = Token(rsa, "api://00000000-0000-0000-0000-000000000009", Issuer, "CatStream.Access");
+        var wrongAudience = await SendBearer(client, "/api/labels", wrongAudienceToken);
+        Assert.Equal(HttpStatusCode.Unauthorized, wrongAudience.StatusCode);
+        Assert.Contains("Bearer", wrongAudience.Headers.WwwAuthenticate.ToString(), StringComparison.Ordinal);
+        Assert.Contains(logs, line => line.Contains("wrong audience", StringComparison.Ordinal));
+        Assert.DoesNotContain(logs, line => line.Contains(wrongAudienceToken, StringComparison.Ordinal));
         Assert.Equal(HttpStatusCode.Unauthorized, (await SendBearer(client, "/api/labels", Token(rsa, Audience, Issuer.Replace(Tenant, "00000000-0000-0000-0000-000000000009", StringComparison.Ordinal), "CatStream.Access"))).StatusCode);
         Assert.Equal(HttpStatusCode.Unauthorized, (await SendBearer(client, "/api/labels", Token(rsa, Audience, Issuer, null))).StatusCode);
-        Assert.Equal(HttpStatusCode.Unauthorized, (await SendBearer(client, "/api/labels", Token(rsa, Audience, Issuer, "Other.Read"))).StatusCode);
+        var missingScope = Token(rsa, Audience, Issuer, "Other.Read");
+        var missingScopeResponse = await SendBearer(client, "/api/labels", missingScope);
+        Assert.Equal(HttpStatusCode.Unauthorized, missingScopeResponse.StatusCode);
+        Assert.Contains(logs, line => line.Contains("api auth rejected: missing scope", StringComparison.Ordinal));
+        Assert.DoesNotContain(logs, line => line.Contains(missingScope, StringComparison.Ordinal));
         Assert.Equal(HttpStatusCode.Unauthorized, (await SendBearer(client, "/api/labels", Token(rsa, Audience, Issuer, null, roles: "App.Role"))).StatusCode);
         Assert.Equal(HttpStatusCode.Unauthorized, (await SendBearer(client, "/api/labels", Token(rsa, Audience, Issuer, "CatStream.Access", expires: DateTime.UtcNow.AddHours(-3)))).StatusCode);
 
@@ -172,6 +186,65 @@ public class EntraAuthTests
         var ok = new HttpRequestMessage(HttpMethod.Get, "/api/labels");
         ok.Headers.TryAddWithoutValidation("cf-access-token", token);
         Assert.Equal(HttpStatusCode.ServiceUnavailable, (await client.SendAsync(ok)).StatusCode);
+    }
+
+    [Fact]
+    public async Task EntraWithAValidAccessJwtReturnsOk()
+    {
+        using var entra = RSA.Create(2048);
+        using var access = RSA.Create(2048);
+        var labels = Path.Combine(Path.GetTempPath(), "labels-" + Guid.NewGuid().ToString("N") + ".json");
+        await File.WriteAllTextAsync(labels, "[\"label-a\"]");
+        try
+        {
+            await using var factory = new ApiFactory(new Dictionary<string, string?>
+            {
+                ["CATSTREAM_ENTRA_ENABLED"] = "false",
+                ["CATSTREAM_ENTRA_TENANT_ID"] = Tenant,
+                ["CATSTREAM_ENTRA_API_AUDIENCE"] = Audience,
+                ["CATSTREAM_LABELS_PATH"] = labels,
+                ["CATSTREAM_CF_ACCESS_TEAM"] = "example",
+                ["CATSTREAM_CF_ACCESS_AUD"] = "audience-placeholder",
+            }, new StubHandler(_ => Json(Jwks(access))))
+            {
+                EntraMetadata = MetadataHandler(entra),
+            };
+            using var client = factory.CreateClient();
+            var request = new HttpRequestMessage(HttpMethod.Get, "/api/labels");
+            request.Headers.TryAddWithoutValidation("Cf-Access-Jwt-Assertion", AccessToken(access));
+            var response = await client.SendAsync(request);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            Assert.Contains("label-a", await response.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        }
+        finally
+        {
+            File.Delete(labels);
+        }
+    }
+
+    [Fact]
+    public void DeployJobMapsCloudflareVarsOntoTheExistingEnvNames()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null && !File.Exists(Path.Combine(dir.FullName, ".github", "workflows", "ci.yml")))
+        {
+            dir = dir.Parent;
+        }
+
+        Assert.NotNull(dir);
+        var workflow = File.ReadAllText(Path.Combine(dir!.FullName, ".github", "workflows", "ci.yml"));
+        Assert.Contains("vars.CF_ACCESS_TEAM_DOMAIN || ''", workflow, StringComparison.Ordinal);
+        Assert.Contains("vars.CF_ACCESS_AUD || ''", workflow, StringComparison.Ordinal);
+        Assert.Contains("vars.CATSTREAM_CF_ACCESS_TEAM || ''", workflow, StringComparison.Ordinal);
+        Assert.Contains("vars.CATSTREAM_CF_ACCESS_AUD || ''", workflow, StringComparison.Ordinal);
+        Assert.Contains("append_env CATSTREAM_CF_ACCESS_TEAM", workflow, StringComparison.Ordinal);
+        Assert.Contains("append_env CATSTREAM_CF_ACCESS_AUD", workflow, StringComparison.Ordinal);
+
+        var settings = CatStreamSettings.Load(Config(
+            ("CATSTREAM_CF_ACCESS_TEAM", "example"),
+            ("CATSTREAM_CF_ACCESS_AUD", "audience-placeholder")));
+        Assert.True(settings.Auth.CloudflareEnabled);
+        Assert.Equal("example.cloudflareaccess.com", settings.Auth.CloudflareTeamHost);
     }
 
     [Fact]
