@@ -61,6 +61,11 @@ Values wrapped as `<PLACEHOLDER>` in `src/CatStream.Api/appsettings.json` are ig
 | `CatStream__CloudflareAccessTeam` | same | ASP.NET alias. |
 | `CATSTREAM_CF_ACCESS_AUD` | unset | Cloudflare Access application AUD tag. |
 | `CatStream__CloudflareAccessAud` | same | ASP.NET alias. |
+| `CATSTREAM_ENTRA_TENANT_ID` | unset | Entra tenant id for bearer auth. Bearer auth stays off when this or the audience is empty. |
+| `CatStream__EntraTenantId` | same | ASP.NET alias. |
+| `CATSTREAM_ENTRA_API_AUDIENCE` | unset | Expected access-token audience, usually `api://<api-id>`. The id without `api://` is also accepted. |
+| `CatStream__EntraApiAudience` | same | ASP.NET alias. |
+| `CATSTREAM_ENTRA_REQUIRED_SCOPE` | `CatStream.Access` | Space-free scope that the token `scp` claim must include. |
 | `CATSTREAM_SNAPSHOT_DIR` | `/var/lib/catstream/snapshots` | Directory of event JPEGs written by the vision worker. Outside the install directories. |
 | `CatStream__SnapshotDir` | same | ASP.NET alias, lower priority than `CATSTREAM_SNAPSHOT_DIR`. |
 | `CATSTREAM_LABELS_PATH` | unset | Path to the model's `labels.json`. Required for `GET /api/labels` and for checking a correction label. |
@@ -159,8 +164,11 @@ gh variable set CATSTREAM_CF_ACCESS_AUD -R yeifermp-dev/catstream-api
 | `CATSTREAM_CORS_ORIGINS` | omitted; no browser origins |
 | `CATSTREAM_CF_ACCESS_TEAM` | omitted; the Cloudflare Access JWT check stays off |
 | `CATSTREAM_CF_ACCESS_AUD` | omitted |
+| `ENTRA_TENANT_ID` | omitted; written as `CATSTREAM_ENTRA_TENANT_ID` only when non-blank. Bearer auth stays off when it is empty |
+| `ENTRA_API_AUDIENCE` | omitted; written as `CATSTREAM_ENTRA_API_AUDIENCE` only when non-blank |
+| `ENTRA_API_SCOPE` | omitted; written as `CATSTREAM_ENTRA_REQUIRED_SCOPE` only when non-blank. The scope then defaults to `CatStream.Access` |
 
-Set `CATSTREAM_CF_ACCESS_TEAM` and `CATSTREAM_CF_ACCESS_AUD` together. Each optional value is written only when non-blank. `CATSTREAM_MEDIAMTX_BASE_URL` is the exception: a blank variable still writes `http://localhost:8888`. `CATSTREAM_WEB_ROOT` is the directory of the published mobile web export. `CATSTREAM_EXPO_ACCESS_TOKEN` is a repository secret and is not printed. Every deploy writes `ASPNETCORE_URLS=http://127.0.0.1:5080`.
+`ENTRA_SPA_CLIENT_ID` is not written into the service environment. Set `CATSTREAM_CF_ACCESS_TEAM` and `CATSTREAM_CF_ACCESS_AUD` together. Each optional value is written only when non-blank. `CATSTREAM_MEDIAMTX_BASE_URL` is the exception: a blank variable still writes `http://localhost:8888`. `CATSTREAM_WEB_ROOT` is the directory of the published mobile web export. `CATSTREAM_EXPO_ACCESS_TOKEN` is a repository secret and is not printed. Every deploy writes `ASPNETCORE_URLS=http://127.0.0.1:5080`.
 
 ### Status and logs
 
@@ -192,7 +200,25 @@ ingress:
 1. **Edge only (default).** Entra and the Cloudflare Access JWT check are off. Put Cloudflare Access in front of the tunnel. This process trusts that path and does not inspect tokens.
 2. **Microsoft Entra ID.** Set `AZURE_TENANT_ID` and `AZURE_CLIENT_ID` or `AZURE_AUDIENCE` (or set `CATSTREAM_ENTRA_ENABLED=true` with those values). The API validates the bearer JWT with Microsoft.Identity.Web. Other routes then require `Authorization: Bearer`.
 3. **Cloudflare Access JWT.** Set `CATSTREAM_CF_ACCESS_TEAM` and `CATSTREAM_CF_ACCESS_AUD`. Access forwards the application JWT to the origin in `Cf-Access-Jwt-Assertion`. Non-browser clients send that same JWT in `cf-access-token`, and this process accepts that header too. When both headers are present, only `Cf-Access-Jwt-Assertion` is validated, so the second header cannot replace the token Access attached. The `CF_Authorization` cookie and query strings are not accepted. Validation requires the team issuer (`https://<team>.cloudflareaccess.com`), the configured audience, a signature checked against `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`, and a current lifetime. Malformed tokens are rejected.
-4. **Both.** When both are configured, a request must pass both checks.
+4. **Both.** When both the older Entra settings and Cloudflare Access are configured, a request must pass both checks. The bearer mode below is different: either check is enough.
+
+## Entra bearer or Cloudflare Access
+
+GitHub Actions variables `ENTRA_TENANT_ID`, `ENTRA_API_AUDIENCE`, and `ENTRA_API_SCOPE` are written into the service environment as `CATSTREAM_ENTRA_TENANT_ID`, `CATSTREAM_ENTRA_API_AUDIENCE`, and `CATSTREAM_ENTRA_REQUIRED_SCOPE`. `ENTRA_SPA_CLIENT_ID` is for the web client. This process does not read it. `CATSTREAM_ENTRA_REQUIRED_SCOPE` defaults to `CatStream.Access` when it is unset. A full scope URI is reduced to the part after the last `/` before it is compared with the token `scp` claim, which carries only that short name. `CatStream__EntraTenantId`, `CatStream__EntraApiAudience`, and `CatStream__EntraRequiredScope` are the lower-priority aliases.
+
+If the tenant id or the audience is empty, or the tenant id is not a UUID, bearer auth stays off. Startup logs one information line, `entra bearer auth disabled`, and the process still starts. The older `AZURE_TENANT_ID` mode and the Cloudflare Access check are unchanged in that case.
+
+When the tenant id and audience are set, bearer auth is on for every `/api` route, including `/api/video/` and `/api/events/{id}/snapshot`. `/health` and the web shell stay anonymous. A token is accepted when its issuer and metadata address are `https://login.microsoftonline.com/<tenant>/v2.0`, the signature matches the OIDC signing keys, the lifetime is current, and the audience is either `CATSTREAM_ENTRA_API_AUDIENCE` or the API client id formed by removing a leading `api://`. The `scp` claim must contain the required scope as a space-separated value. A token with only `roles` and no `scp` is rejected.
+
+The same routes also accept a Cloudflare Access JWT when `CATSTREAM_CF_ACCESS_TEAM` and `CATSTREAM_CF_ACCESS_AUD` are set. One success is enough: a valid bearer token or a valid Access token. This replaces the older "both required" behavior only while the new tenant and audience variables are set.
+
+`/api/video/` and `/api/events/{id}/snapshot` also accept the bearer token in the `access_token` query parameter, for players and image tags that cannot set a header. Other routes ignore that parameter. The value is removed before a video request is forwarded upstream, and request logs record the path without the query. When that query token is what authorized the playlist request, the proxy adds the same `access_token` to segment, variant, and key URIs inside the `.m3u8` response, so a player that cannot send headers can keep requesting media. A request authorized by the `Authorization` header does not get that query added. Putting a bearer token in a query string or in a playlist can leak it through browser history, Referer headers, and intermediary logs. Prefer the `Authorization` header when the client can set it.
+
+When `CATSTREAM_CORS_ORIGINS` is set, `Authorization` is already an allowed request header, along with the Access headers. Origins still come only from that variable.
+
+Cloudflare Access in front of the tunnel still runs before this process sees the request. An Entra bearer token does not satisfy that edge check. After bearer validation is confirmed, the Access application needs a Bypass policy, or a Service Auth policy for non-browser clients, that covers the API paths. Until that policy exists, clients must still pass Access at the edge, and this process will accept the Access JWT without an Entra token.
+
+To verify: call `GET /api/labels` with `Authorization: Bearer` and expect a response other than 401 when the token is valid. Repeat with only `Cf-Access-Jwt-Assertion` or `cf-access-token` and expect the same. Call `/api/events` with `access_token` in the query and expect 401. Call `/api/video/<camera>/index.m3u8?access_token=...` and expect the token not to appear on the media origin request.
 
 ## HTTP API
 

@@ -79,6 +79,7 @@ public sealed class CatStreamSettings
     public PushSettings Push { get; init; } = PushSettings.Default;
     public WebPushSettings WebPush { get; init; } = WebPushSettings.Disabled;
     public AuthSettings Auth { get; init; } = AuthSettings.Disabled;
+    public EntraJwtSettings EntraJwt { get; init; } = EntraJwtSettings.Disabled;
     public string SnapshotDir { get; init; } = DefaultSnapshotDir;
     public string? LabelsPath { get; init; }
 
@@ -106,6 +107,7 @@ public sealed class CatStreamSettings
         var webPush = LoadWebPush(configuration);
         var snapshotDir = Pick(configuration, "CATSTREAM_SNAPSHOT_DIR", "CatStream:SnapshotDir") ?? DefaultSnapshotDir;
         var labelsPath = Pick(configuration, "CATSTREAM_LABELS_PATH", "CatStream:LabelsPath");
+        var entraJwt = EntraBearer.Load(configuration);
 
         return new CatStreamSettings
         {
@@ -121,6 +123,7 @@ public sealed class CatStreamSettings
             Push = push,
             WebPush = webPush,
             Auth = auth,
+            EntraJwt = entraJwt,
             SnapshotDir = snapshotDir,
             LabelsPath = labelsPath,
         };

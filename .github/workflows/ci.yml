@@ -95,6 +95,9 @@ jobs:
           CATSTREAM_CORS_ORIGINS: ${{ vars.CATSTREAM_CORS_ORIGINS }}
           CATSTREAM_CF_ACCESS_TEAM: ${{ vars.CATSTREAM_CF_ACCESS_TEAM }}
           CATSTREAM_CF_ACCESS_AUD: ${{ vars.CATSTREAM_CF_ACCESS_AUD }}
+          CATSTREAM_ENTRA_TENANT_ID: ${{ vars.ENTRA_TENANT_ID || '' }}
+          CATSTREAM_ENTRA_API_AUDIENCE: ${{ vars.ENTRA_API_AUDIENCE || '' }}
+          CATSTREAM_ENTRA_REQUIRED_SCOPE: ${{ vars.ENTRA_API_SCOPE || '' }}
         run: |
           set -euo pipefail
           is_blank() {
@@ -177,6 +180,15 @@ jobs:
             if (( team_set == 1 )); then
               append_env CATSTREAM_CF_ACCESS_TEAM "${CATSTREAM_CF_ACCESS_TEAM}"
               append_env CATSTREAM_CF_ACCESS_AUD "${CATSTREAM_CF_ACCESS_AUD}"
+            fi
+            if ! is_blank "${CATSTREAM_ENTRA_TENANT_ID:-}"; then
+              append_env CATSTREAM_ENTRA_TENANT_ID "${CATSTREAM_ENTRA_TENANT_ID}"
+            fi
+            if ! is_blank "${CATSTREAM_ENTRA_API_AUDIENCE:-}"; then
+              append_env CATSTREAM_ENTRA_API_AUDIENCE "${CATSTREAM_ENTRA_API_AUDIENCE}"
+            fi
+            if ! is_blank "${CATSTREAM_ENTRA_REQUIRED_SCOPE:-}"; then
+              append_env CATSTREAM_ENTRA_REQUIRED_SCOPE "${CATSTREAM_ENTRA_REQUIRED_SCOPE}"
             fi
           } > /opt/catstream-api/.deploy-env
 
