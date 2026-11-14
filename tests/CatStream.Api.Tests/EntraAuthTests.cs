@@ -67,8 +67,8 @@ public class EntraAuthTests
         Assert.Equal(HttpStatusCode.Unauthorized, anonymous.StatusCode);
         Assert.Contains("Bearer", anonymous.Headers.WwwAuthenticate.ToString(), StringComparison.Ordinal);
         Assert.Contains(logs, line => line.Contains("api auth rejected: no header", StringComparison.Ordinal));
-        Assert.Contains(logs, line => line.Contains("auth modes: entra bearer on, cloudflare access off", StringComparison.Ordinal));
-        Assert.Contains(logs, line => line.Contains("set CATSTREAM_CF_ACCESS_TEAM and CATSTREAM_CF_ACCESS_AUD", StringComparison.Ordinal));
+        Assert.Contains(logs, line => line.Contains("auth mode: entra bearer is the only auth mode (on)", StringComparison.Ordinal));
+        Assert.DoesNotContain(logs, line => line.Contains("not configured", StringComparison.Ordinal));
 
         var valid = Token(rsa, Audience, Issuer, "CatStream.Access");
         Assert.Equal(HttpStatusCode.ServiceUnavailable, (await SendBearer(client, "/api/labels", valid)).StatusCode);
@@ -168,62 +168,35 @@ public class EntraAuthTests
     }
 
     [Fact]
-    public async Task DisabledBearerLeavesCloudflareAccessInPlace()
+    public async Task UnconfiguredBearerClosesProtectedRoutes()
     {
-        using var rsa = RSA.Create(2048);
-        var handler = new StubHandler(_ => Json(Jwks(rsa)));
-        var token = AccessToken(rsa);
+        var logs = new List<string>();
         await using var factory = new ApiFactory(new Dictionary<string, string?>
         {
             ["CATSTREAM_ENTRA_ENABLED"] = "false",
-            ["CATSTREAM_ENTRA_TENANT_ID"] = "",
-            ["CATSTREAM_CF_ACCESS_TEAM"] = "example",
-            ["CATSTREAM_CF_ACCESS_AUD"] = "audience-placeholder",
-        }, handler);
+        })
+        {
+            InformationLogs = logs,
+            OpenWhenUnauthenticated = false,
+        };
         using var client = factory.CreateClient();
 
-        Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync("/api/labels")).StatusCode);
-        var ok = new HttpRequestMessage(HttpMethod.Get, "/api/labels");
-        ok.Headers.TryAddWithoutValidation("cf-access-token", token);
-        Assert.Equal(HttpStatusCode.ServiceUnavailable, (await client.SendAsync(ok)).StatusCode);
+        var denied = await client.GetAsync("/api/labels");
+        Assert.Equal(HttpStatusCode.Unauthorized, denied.StatusCode);
+        Assert.Contains("Bearer", denied.Headers.WwwAuthenticate.ToString(), StringComparison.Ordinal);
+        Assert.Contains("\"error\":\"unauthorized\"", (await denied.Content.ReadAsStringAsync()).Replace(" ", ""), StringComparison.Ordinal);
+        Assert.Contains(logs, line => line.Contains("entra bearer is the only auth mode and it is not configured", StringComparison.Ordinal));
+        Assert.Contains(logs, line => line.Contains("CATSTREAM_ENTRA_TENANT_ID and CATSTREAM_ENTRA_API_AUDIENCE", StringComparison.Ordinal));
+
+        var ignored = new HttpRequestMessage(HttpMethod.Get, "/api/labels");
+        ignored.Headers.TryAddWithoutValidation("Authorization", "Bearer not-a-token");
+        var rejected = await client.SendAsync(ignored);
+        Assert.Equal(HttpStatusCode.Unauthorized, rejected.StatusCode);
+        Assert.Contains("Bearer", rejected.Headers.WwwAuthenticate.ToString(), StringComparison.Ordinal);
     }
 
     [Fact]
-    public async Task EntraWithAValidAccessJwtReturnsOk()
-    {
-        using var entra = RSA.Create(2048);
-        using var access = RSA.Create(2048);
-        var labels = Path.Combine(Path.GetTempPath(), "labels-" + Guid.NewGuid().ToString("N") + ".json");
-        await File.WriteAllTextAsync(labels, "[\"label-a\"]");
-        try
-        {
-            await using var factory = new ApiFactory(new Dictionary<string, string?>
-            {
-                ["CATSTREAM_ENTRA_ENABLED"] = "false",
-                ["CATSTREAM_ENTRA_TENANT_ID"] = Tenant,
-                ["CATSTREAM_ENTRA_API_AUDIENCE"] = Audience,
-                ["CATSTREAM_LABELS_PATH"] = labels,
-                ["CATSTREAM_CF_ACCESS_TEAM"] = "example",
-                ["CATSTREAM_CF_ACCESS_AUD"] = "audience-placeholder",
-            }, new StubHandler(_ => Json(Jwks(access))))
-            {
-                EntraMetadata = MetadataHandler(entra),
-            };
-            using var client = factory.CreateClient();
-            var request = new HttpRequestMessage(HttpMethod.Get, "/api/labels");
-            request.Headers.TryAddWithoutValidation("Cf-Access-Jwt-Assertion", AccessToken(access));
-            var response = await client.SendAsync(request);
-            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-            Assert.Contains("label-a", await response.Content.ReadAsStringAsync(), StringComparison.Ordinal);
-        }
-        finally
-        {
-            File.Delete(labels);
-        }
-    }
-
-    [Fact]
-    public void DeployJobMapsCloudflareVarsOntoTheExistingEnvNames()
+    public void DeployJobWritesEntraVariablesOnly()
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);
         while (dir is not null && !File.Exists(Path.Combine(dir.FullName, ".github", "workflows", "ci.yml")))
@@ -233,50 +206,12 @@ public class EntraAuthTests
 
         Assert.NotNull(dir);
         var workflow = File.ReadAllText(Path.Combine(dir!.FullName, ".github", "workflows", "ci.yml"));
-        Assert.Contains("vars.CF_ACCESS_TEAM_DOMAIN || ''", workflow, StringComparison.Ordinal);
-        Assert.Contains("vars.CF_ACCESS_AUD || ''", workflow, StringComparison.Ordinal);
-        Assert.Contains("vars.CATSTREAM_CF_ACCESS_TEAM || ''", workflow, StringComparison.Ordinal);
-        Assert.Contains("vars.CATSTREAM_CF_ACCESS_AUD || ''", workflow, StringComparison.Ordinal);
-        Assert.Contains("append_env CATSTREAM_CF_ACCESS_TEAM", workflow, StringComparison.Ordinal);
-        Assert.Contains("append_env CATSTREAM_CF_ACCESS_AUD", workflow, StringComparison.Ordinal);
-
-        var settings = CatStreamSettings.Load(Config(
-            ("CATSTREAM_CF_ACCESS_TEAM", "example"),
-            ("CATSTREAM_CF_ACCESS_AUD", "audience-placeholder")));
-        Assert.True(settings.Auth.CloudflareEnabled);
-        Assert.Equal("example.cloudflareaccess.com", settings.Auth.CloudflareTeamHost);
-    }
-
-    [Fact]
-    public async Task CloudflareAccessStillAuthorizesWhenBearerAuthIsEnabled()
-    {
-        using var entra = RSA.Create(2048);
-        using var access = RSA.Create(2048);
-        var handler = new StubHandler(_ => Json(Jwks(access)));
-        var logs = new List<string>();
-        await using var factory = new ApiFactory(new Dictionary<string, string?>
-        {
-            ["CATSTREAM_ENTRA_ENABLED"] = "false",
-            ["CATSTREAM_ENTRA_TENANT_ID"] = Tenant,
-            ["CATSTREAM_ENTRA_API_AUDIENCE"] = Audience,
-            ["CATSTREAM_CF_ACCESS_TEAM"] = "example",
-            ["CATSTREAM_CF_ACCESS_AUD"] = "audience-placeholder",
-        }, handler)
-        {
-            EntraMetadata = MetadataHandler(entra),
-            InformationLogs = logs,
-        };
-        using var client = factory.CreateClient();
-
-        Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync("/api/labels")).StatusCode);
-        var request = new HttpRequestMessage(HttpMethod.Get, "/api/labels");
-        request.Headers.TryAddWithoutValidation("Cf-Access-Jwt-Assertion", AccessToken(access));
-        Assert.Equal(HttpStatusCode.ServiceUnavailable, (await client.SendAsync(request)).StatusCode);
-
-        var both = new HttpRequestMessage(HttpMethod.Get, "/api/events");
-        both.Headers.TryAddWithoutValidation("Authorization", "Bearer " + Token(entra, Audience, Issuer, "CatStream.Access"));
-        both.Headers.TryAddWithoutValidation("cf-access-token", "not-a-token");
-        Assert.Equal(HttpStatusCode.ServiceUnavailable, (await client.SendAsync(both)).StatusCode);
+        Assert.DoesNotContain("CF_ACCESS_TEAM_DOMAIN", workflow, StringComparison.Ordinal);
+        Assert.DoesNotContain("CF_ACCESS_AUD", workflow, StringComparison.Ordinal);
+        Assert.DoesNotContain("CATSTREAM_CF_ACCESS_TEAM", workflow, StringComparison.Ordinal);
+        Assert.DoesNotContain("CATSTREAM_CF_ACCESS_AUD", workflow, StringComparison.Ordinal);
+        Assert.Contains("vars.ENTRA_TENANT_ID || ''", workflow, StringComparison.Ordinal);
+        Assert.Contains("append_env CATSTREAM_ENTRA_TENANT_ID", workflow, StringComparison.Ordinal);
     }
 
     private static ApiFactory Factory(RSA rsa, List<string> logs, params (string Key, string? Value)[] extra)
@@ -346,17 +281,6 @@ public class EntraAuthTests
             Expires = expires ?? DateTime.UtcNow.AddMinutes(10),
             IssuedAt = DateTime.UtcNow.AddMinutes(-1),
             Claims = claims,
-            SigningCredentials = new SigningCredentials(new RsaSecurityKey(rsa) { KeyId = "k1" }, SecurityAlgorithms.RsaSha256),
-        });
-    }
-
-    private static string AccessToken(RSA rsa)
-    {
-        return new JsonWebTokenHandler().CreateToken(new SecurityTokenDescriptor
-        {
-            Issuer = "https://example.cloudflareaccess.com",
-            Audience = "audience-placeholder",
-            Expires = DateTime.UtcNow.AddMinutes(5),
             SigningCredentials = new SigningCredentials(new RsaSecurityKey(rsa) { KeyId = "k1" }, SecurityAlgorithms.RsaSha256),
         });
     }

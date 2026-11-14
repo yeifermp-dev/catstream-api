@@ -61,7 +61,6 @@ builder.Services.AddHttpClient<VideoProxy>(client =>
     UseCookies = false,
     AutomaticDecompression = DecompressionMethods.None,
 });
-builder.Services.AddHttpClient("cloudflare-access", client => client.Timeout = TimeSpan.FromSeconds(5));
 if (settings.Push.Enabled)
 {
     builder.Services.AddHttpClient<ExpoPushClient>(client =>
@@ -99,22 +98,13 @@ if (settings.Push.Enabled || settings.WebPush.Enabled)
         settings.WebPush.Enabled ? sp.GetRequiredService<IWebPushSender>() : null));
     builder.Services.AddHostedService<PushWorker>();
 }
-builder.Services.AddSingleton(sp => new CloudflareAccessValidator(
-    sp.GetRequiredService<IHttpClientFactory>().CreateClient("cloudflare-access"),
-    sp.GetRequiredService<CatStreamSettings>().Auth,
-    sp.GetRequiredService<ILogger<CloudflareAccessValidator>>()));
-
 if (settings.CorsOrigins.Count > 0)
 {
     builder.Services.AddCors(options =>
     {
         options.AddDefaultPolicy(policy =>
             policy.WithOrigins([.. settings.CorsOrigins])
-                .WithHeaders(
-                    "authorization",
-                    "cf-access-token",
-                    "CF-Access-Client-Id",
-                    "CF-Access-Client-Secret")
+                .WithHeaders("authorization")
                 .AllowAnyMethod()
                 .AllowCredentials());
     });
@@ -122,12 +112,8 @@ if (settings.CorsOrigins.Count > 0)
 
 if (settings.EntraJwt.Enabled)
 {
-    var authentication = builder.Services.AddAuthentication();
+    var authentication = builder.Services.AddAuthentication(EntraBearer.Scheme);
     EntraBearer.Add(authentication, settings.EntraJwt);
-    if (settings.Auth.CloudflareEnabled)
-    {
-        authentication.AddScheme<AuthenticationSchemeOptions, CloudflareAccessHandler>(CloudflareAccessHandler.SchemeName, _ => { });
-    }
 }
 else if (settings.Auth.EntraEnabled)
 {
@@ -157,48 +143,32 @@ else if (settings.Auth.EntraEnabled)
         };
     });
 }
+else
+{
+    builder.Services.AddAuthentication(EntraBearer.Scheme)
+        .AddScheme<AuthenticationSchemeOptions, ClosedAuthenticationHandler>(EntraBearer.Scheme, _ => { });
+}
 
 builder.Services.AddAuthorization(options =>
 {
-    if (settings.EntraJwt.Enabled)
-    {
-        var schemes = new List<string> { EntraBearer.Scheme };
-        if (settings.Auth.CloudflareEnabled)
-        {
-            schemes.Add(CloudflareAccessHandler.SchemeName);
-        }
-
-        options.FallbackPolicy = new AuthorizationPolicyBuilder([.. schemes])
-            .RequireAuthenticatedUser()
-            .Build();
-    }
-    else if (settings.Auth.EntraEnabled)
-    {
-        options.FallbackPolicy = new AuthorizationPolicyBuilder()
-            .RequireAuthenticatedUser()
-            .Build();
-    }
+    var builderPolicy = settings.EntraJwt.Enabled || !settings.Auth.EntraEnabled
+        ? new AuthorizationPolicyBuilder(EntraBearer.Scheme)
+        : new AuthorizationPolicyBuilder();
+    options.FallbackPolicy = builderPolicy.RequireAuthenticatedUser().Build();
 });
 
 builder.WebHost.ConfigureKestrel(options => options.AddServerHeader = false);
 
 var app = builder.Build();
 app.Logger.LogInformation(
-    "auth modes: entra bearer {EntraBearer}, cloudflare access {CloudflareAccess}, legacy entra {LegacyEntra}, push {Push}, webpush {WebPush}",
+    "auth mode: entra bearer is the only auth mode ({State}); push {Push}; webpush {WebPush}",
     settings.EntraJwt.Enabled ? "on" : "off",
-    settings.Auth.CloudflareEnabled ? "on" : "off",
-    settings.Auth.EntraEnabled ? "on" : "off",
     settings.Push.Enabled ? "on" : "off",
     settings.WebPush.Enabled ? "on" : "off");
-if (!settings.EntraJwt.Enabled)
+if (!settings.EntraJwt.Enabled && !settings.Auth.EntraEnabled)
 {
-    app.Logger.LogInformation("entra bearer auth disabled");
-}
-
-if (settings.EntraJwt.Enabled && !settings.Auth.CloudflareEnabled)
-{
-    app.Logger.LogWarning(
-        "entra bearer is on but cloudflare access is not configured; set CATSTREAM_CF_ACCESS_TEAM and CATSTREAM_CF_ACCESS_AUD");
+    app.Logger.LogInformation(
+        "entra bearer is the only auth mode and it is not configured; protected routes return 401. Set CATSTREAM_ENTRA_TENANT_ID and CATSTREAM_ENTRA_API_AUDIENCE.");
 }
 
 if (settings.ConnectionString is not null)
@@ -248,38 +218,9 @@ if (settings.CorsOrigins.Count > 0)
     app.UseCors();
 }
 
-// The shell is anonymous. Cloudflare Access already gates the hostname, and the
-// browser has to load it before the app can sign in and call /api.
+// The shell is anonymous so the browser can load it before sign-in.
 app.UseCatStreamWeb(settings);
-
-if (settings.EntraJwt.Enabled || settings.Auth.EntraEnabled)
-{
-    app.UseAuthentication();
-}
-
-if (settings.Auth.CloudflareEnabled && !settings.EntraJwt.Enabled)
-{
-    app.Use(async (context, next) =>
-    {
-        if (HttpMethods.IsOptions(context.Request.Method) || context.Request.Path.StartsWithSegments("/health"))
-        {
-            await next();
-            return;
-        }
-
-        var validator = context.RequestServices.GetRequiredService<CloudflareAccessValidator>();
-        var token = AccessToken.Read(context.Request.Headers);
-        if (!await validator.IsValidAsync(token, context.RequestAborted))
-        {
-            ApiAuth.SetReason(context, string.IsNullOrWhiteSpace(token) ? "no header" : "invalid token");
-            await ApiAuth.WriteUnauthorizedAsync(context, context.RequestServices.GetRequiredService<ILoggerFactory>());
-            return;
-        }
-
-        await next();
-    });
-}
-
+app.UseAuthentication();
 app.UseAuthorization();
 app.MapCatStream();
 app.Run();

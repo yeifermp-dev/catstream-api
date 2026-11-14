@@ -52,12 +52,9 @@ public sealed record AuthSettings(
     bool EntraEnabled,
     string? TenantId,
     string? ClientId,
-    string? Audience,
-    bool CloudflareEnabled,
-    string? CloudflareTeamHost,
-    string? CloudflareAudience)
+    string? Audience)
 {
-    public static AuthSettings Disabled { get; } = new(false, null, null, null, false, null, null);
+    public static AuthSettings Disabled { get; } = new(false, null, null, null);
 }
 
 public sealed class CatStreamSettings
@@ -383,28 +380,11 @@ public sealed class CatStreamSettings
             throw new InvalidOperationException("Entra authentication requires a tenant id and a client id or audience.");
         }
 
-        var team = Pick(configuration, "CATSTREAM_CF_ACCESS_TEAM", "CatStream:CloudflareAccessTeam");
-        var cloudflareAudience = Pick(configuration, "CATSTREAM_CF_ACCESS_AUD", "CatStream:CloudflareAccessAud");
-        if (team is null != cloudflareAudience is null)
-        {
-            throw new InvalidOperationException("Cloudflare Access requires both CATSTREAM_CF_ACCESS_TEAM and CATSTREAM_CF_ACCESS_AUD.");
-        }
-
-        string? teamHost = null;
-        var cloudflare = team is not null && cloudflareAudience is not null;
-        if (cloudflare)
-        {
-            teamHost = NormalizeTeamHost(team!);
-        }
-
         return new AuthSettings(
             entra,
             entra ? tenant : null,
             entra ? client : null,
-            entra ? audience ?? client : null,
-            cloudflare,
-            teamHost,
-            cloudflare ? cloudflareAudience : null);
+            entra ? audience ?? client : null);
     }
 
     private static IReadOnlySet<string> ParseIdList(string text)
@@ -461,28 +441,6 @@ public sealed class CatStreamSettings
         }
 
         return origins;
-    }
-
-    private static string NormalizeTeamHost(string team)
-    {
-        var host = team.Trim();
-        if (host.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
-        {
-            host = host["https://".Length..];
-        }
-
-        host = host.TrimEnd('/');
-        if (!host.Contains('.'))
-        {
-            host += ".cloudflareaccess.com";
-        }
-
-        if (host.Contains('/') || host.Contains(':') || !host.EndsWith(".cloudflareaccess.com", StringComparison.OrdinalIgnoreCase))
-        {
-            throw new InvalidOperationException("Cloudflare Access team must be a cloudflareaccess.com team name.");
-        }
-
-        return host.ToLowerInvariant();
     }
 
     private static string? Pick(IConfiguration configuration, params string[] keys)

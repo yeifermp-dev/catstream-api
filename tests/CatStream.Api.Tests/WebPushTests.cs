@@ -191,13 +191,12 @@ public class WebPushConfigTests
     }
 
     [Fact]
-    public void CallerIdentityUsesEntraThenAccessClaims()
+    public void CallerIdentityUsesEntraClaims()
     {
         var entra = new DefaultHttpContext();
         entra.User = new ClaimsPrincipal(new ClaimsIdentity(
             [new Claim("oid", "entra-subscriber")],
             authenticationType: "Bearer"));
-        entra.Request.Headers["cf-access-token"] = SignedToken(RSA.Create(2048), "access-subscriber");
         Assert.True(CallerIdentity.TryResolve(entra, out var entraKey));
         Assert.Equal("entra-subscriber", entraKey);
 
@@ -212,20 +211,7 @@ public class WebPushConfigTests
             authenticationType: "Bearer"));
         Assert.True(CallerIdentity.TryEntra(subOnly, out var subKey));
         Assert.Equal("entra-sub", subKey);
-
-        using var rsa = RSA.Create(2048);
-        var access = new DefaultHttpContext();
-        access.Request.Headers["Cf-Access-Jwt-Assertion"] = SignedToken(rsa, "access-subscriber");
-        Assert.True(CallerIdentity.TryResolve(access, out var accessKey));
-        Assert.Equal("access-subscriber", accessKey);
-
-        Assert.True(CallerIdentity.TryAccess(SignedToken(rsa, null, "subscriber-from-claim"), out var emailKey));
-        Assert.Equal("subscriber-from-claim", emailKey);
-        Assert.False(CallerIdentity.TryAccess(SignedToken(rsa, "bad key"), out _));
         Assert.False(CallerIdentity.TryResolve(new DefaultHttpContext(), out _));
-        access.Request.Headers["Cookie"] = "CF_Authorization=" + SignedToken(rsa, "cookie-subscriber");
-        access.Request.Headers.Remove("Cf-Access-Jwt-Assertion");
-        Assert.False(CallerIdentity.TryResolve(access, out _));
     }
 
     [Fact]
@@ -283,25 +269,23 @@ public class WebPushConfigTests
         return (EncodePublic(parameters), Encode(auth));
     }
 
-    internal static string SignedToken(RSA rsa, string? sub, string? email = null)
+    internal static string SignedToken(RSA rsa, string? sub)
     {
-        var claims = new List<Claim>();
+        var claims = new Dictionary<string, object>
+        {
+            ["scp"] = "CatStream.Access",
+        };
         if (sub is not null)
         {
-            claims.Add(new Claim("sub", sub));
-        }
-
-        if (email is not null)
-        {
-            claims.Add(new Claim("email", email));
+            claims["sub"] = sub;
         }
 
         return new JsonWebTokenHandler().CreateToken(new SecurityTokenDescriptor
         {
-            Issuer = "https://example.cloudflareaccess.com",
-            Audience = "audience-placeholder",
-            Subject = new ClaimsIdentity(claims),
+            Issuer = "https://login.microsoftonline.com/00000000-0000-0000-0000-000000000000/v2.0",
+            Audience = "api://00000000-0000-0000-0000-000000000001",
             Expires = DateTime.UtcNow.AddMinutes(5),
+            Claims = claims,
             SigningCredentials = new SigningCredentials(new RsaSecurityKey(rsa) { KeyId = "k1" }, SecurityAlgorithms.RsaSha256),
         });
     }
@@ -428,17 +412,14 @@ public class WebPushTests
         var (publicKey, privateKey) = WebPushConfigTests.VapidPair();
         var keys = WebPushConfigTests.SubscriptionKeys();
         var updated = WebPushConfigTests.SubscriptionKeys();
-        var handler = new StubHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
-        {
-            Content = new StringContent(Jwks(rsa)),
-        });
-        await using var factory = Factory(handler,
-            ("CATSTREAM_CF_ACCESS_TEAM", "example"),
-            ("CATSTREAM_CF_ACCESS_AUD", "audience-placeholder"),
+        await using var factory = Factory(
+            ("CATSTREAM_ENTRA_TENANT_ID", "00000000-0000-0000-0000-000000000000"),
+            ("CATSTREAM_ENTRA_API_AUDIENCE", "api://00000000-0000-0000-0000-000000000001"),
             ("CATSTREAM_WEBPUSH_ENABLED", "true"),
             ("CATSTREAM_VAPID_PUBLIC_KEY", publicKey),
             ("CATSTREAM_VAPID_PRIVATE_KEY", privateKey),
             ("CATSTREAM_VAPID_SUBJECT", "https://127.0.0.1/webpush"));
+        factory.EntraMetadata = MetadataHandler(rsa);
         using var client = factory.CreateClient();
         var endpoint = "https://127.0.0.1/push/owned";
         var owner = WebPushConfigTests.SignedToken(rsa, "subscriber-a");
@@ -448,7 +429,7 @@ public class WebPushTests
         Assert.Equal(HttpStatusCode.Unauthorized, anonymousKey.StatusCode);
 
         var keyRequest = new HttpRequestMessage(HttpMethod.Get, "/api/push/web/vapid-public-key");
-        keyRequest.Headers.TryAddWithoutValidation("cf-access-token", owner);
+        keyRequest.Headers.TryAddWithoutValidation("Authorization", "Bearer " + owner);
         var key = await client.SendAsync(keyRequest);
         Assert.Equal(HttpStatusCode.OK, key.StatusCode);
         var keyJson = await ReadAsync(key);
@@ -462,7 +443,7 @@ public class WebPushTests
         {
             Content = JsonContent.Create(Body(endpoint, keys)),
         };
-        cookie.Headers.TryAddWithoutValidation("Cookie", "CF_Authorization=" + owner);
+        cookie.Headers.TryAddWithoutValidation("Cookie", "session=" + owner);
         Assert.Equal(HttpStatusCode.Unauthorized, (await client.SendAsync(cookie)).StatusCode);
 
         var nameless = WebPushConfigTests.SignedToken(rsa, null);
@@ -470,7 +451,7 @@ public class WebPushTests
         {
             Content = JsonContent.Create(Body(endpoint, keys)),
         };
-        noIdentity.Headers.TryAddWithoutValidation("cf-access-token", nameless);
+        noIdentity.Headers.TryAddWithoutValidation("Authorization", "Bearer " + nameless);
         Assert.Equal(HttpStatusCode.Unauthorized, (await client.SendAsync(noIdentity)).StatusCode);
 
         var created = await SendAsync(client, HttpMethod.Post, owner, Body(endpoint, keys), "web-push-test");
@@ -514,15 +495,19 @@ public class WebPushTests
     public async Task SubscriptionBodiesAreValidated()
     {
         await _postgres.ResetAsync();
+        using var rsa = RSA.Create(2048);
         var (publicKey, privateKey) = WebPushConfigTests.VapidPair();
         var keys = WebPushConfigTests.SubscriptionKeys();
-        await using var factory = Factory(null,
+        await using var factory = Factory(
+            ("CATSTREAM_ENTRA_TENANT_ID", "00000000-0000-0000-0000-000000000000"),
+            ("CATSTREAM_ENTRA_API_AUDIENCE", "api://00000000-0000-0000-0000-000000000001"),
             ("CATSTREAM_WEBPUSH_ENABLED", "true"),
             ("CATSTREAM_VAPID_PUBLIC_KEY", publicKey),
             ("CATSTREAM_VAPID_PRIVATE_KEY", privateKey),
             ("CATSTREAM_VAPID_SUBJECT", "https://127.0.0.1/webpush"));
+        factory.EntraMetadata = MetadataHandler(rsa);
         using var client = factory.CreateClient();
-        var token = UnsignedIdentity("subscriber-a");
+        var token = WebPushConfigTests.SignedToken(rsa, "subscriber-a");
 
         var http = await SendAsync(client, HttpMethod.Post, token, Body("http://127.0.0.1/push/one", keys), null);
         Assert.Equal(HttpStatusCode.BadRequest, http.StatusCode);
@@ -550,11 +535,16 @@ public class WebPushTests
         await using var unavailable = new ApiFactory(new Dictionary<string, string?>
         {
             ["CATSTREAM_ENTRA_ENABLED"] = "false",
+            ["CATSTREAM_ENTRA_TENANT_ID"] = "00000000-0000-0000-0000-000000000000",
+            ["CATSTREAM_ENTRA_API_AUDIENCE"] = "api://00000000-0000-0000-0000-000000000001",
             ["CATSTREAM_WEBPUSH_ENABLED"] = "true",
             ["CATSTREAM_VAPID_PUBLIC_KEY"] = publicKey,
             ["CATSTREAM_VAPID_PRIVATE_KEY"] = privateKey,
             ["CATSTREAM_VAPID_SUBJECT"] = "https://127.0.0.1/webpush",
-        });
+        })
+        {
+            EntraMetadata = MetadataHandler(rsa),
+        };
         using var noDatabase = unavailable.CreateClient();
         var database = await SendAsync(noDatabase, HttpMethod.Post, token, Body("https://127.0.0.1/push/two", keys), null);
         Assert.Equal(HttpStatusCode.ServiceUnavailable, database.StatusCode);
@@ -722,7 +712,7 @@ public class WebPushTests
         Assert.DoesNotContain(publicKey, logs, StringComparison.Ordinal);
     }
 
-    private ApiFactory Factory(HttpMessageHandler? cloudflare, params (string Key, string? Value)[] extra)
+    private ApiFactory Factory(params (string Key, string? Value)[] extra)
     {
         var settings = new Dictionary<string, string?>
         {
@@ -735,7 +725,27 @@ public class WebPushTests
             settings[key] = value;
         }
 
-        return new ApiFactory(settings, cloudflare);
+        return new ApiFactory(settings);
+    }
+
+    private static HttpMessageHandler MetadataHandler(RSA rsa)
+    {
+        const string issuer = "https://login.microsoftonline.com/00000000-0000-0000-0000-000000000000/v2.0";
+        var jwks = Jwks(rsa);
+        var metadata = "{\"issuer\":\"" + issuer
+            + "\",\"jwks_uri\":\"" + issuer + "/keys"
+            + "\",\"authorization_endpoint\":\"" + issuer + "/authorize"
+            + "\",\"token_endpoint\":\"" + issuer + "/token"
+            + "\",\"response_types_supported\":[\"id_token\"],\"subject_types_supported\":[\"pairwise\"],\"id_token_signing_alg_values_supported\":[\"RS256\"]}";
+        return new StubHandler(request =>
+        {
+            var path = request.RequestUri?.AbsolutePath ?? "";
+            var body = path.Contains("openid-configuration", StringComparison.Ordinal) ? metadata : jwks;
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(body, Encoding.UTF8, "application/json"),
+            };
+        });
     }
 
     private PollScope Poller(RecordingWebPush web, params (string Key, string? Value)[] extra)
@@ -773,7 +783,7 @@ public class WebPushTests
         {
             Content = JsonContent.Create(body),
         };
-        request.Headers.TryAddWithoutValidation("cf-access-token", token);
+        request.Headers.TryAddWithoutValidation("Authorization", "Bearer " + token);
         if (userAgent is not null)
         {
             request.Headers.TryAddWithoutValidation("User-Agent", userAgent);
@@ -900,13 +910,6 @@ public class WebPushTests
     private static object Body(string endpoint, (string P256dh, string Auth) keys)
     {
         return new { endpoint, expirationTime = (string?)null, keys = new { p256dh = keys.P256dh, auth = keys.Auth } };
-    }
-
-    private static string UnsignedIdentity(string sub)
-    {
-        var header = Base64UrlEncoder.Encode(Encoding.UTF8.GetBytes("{\"alg\":\"RS256\"}"));
-        var payload = Base64UrlEncoder.Encode(Encoding.UTF8.GetBytes("{\"sub\":\"" + sub + "\"}"));
-        return header + "." + payload + ".signature";
     }
 
     private static async Task<JsonElement> ReadAsync(HttpResponseMessage response)
