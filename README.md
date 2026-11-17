@@ -4,6 +4,34 @@ Small HTTP API for the pet-feeder camera monitor. It replaces the backend role o
 
 Stack: ASP.NET Core minimal APIs on the current .NET LTS (.NET 10).
 
+## Architecture
+
+`Program.cs` is the composition root. It loads configuration, runs the migrate command when asked, and then uses three host helpers:
+
+- `CatStreamServices` registers the database, the video client, and the push worker.
+- `CatStreamAuthentication` enables Entra bearer auth. When those settings are absent it uses the older Entra settings, or a closed handler that returns 401.
+- `CatStreamPipeline` adds request logging, JSON errors, optional CORS, the anonymous web shell, authentication, and the routes.
+
+Source files are grouped by feature. The namespace stays `CatStream.Api`.
+
+| Folder | Responsibility |
+| --- | --- |
+| `Health` | `GET /health`. |
+| `Cameras` | Camera list, kind, and status mapping. |
+| `Events` | Event reads, snapshots, corrections, and deletes. |
+| `Labels` | Label file loading and `GET /api/labels`. |
+| `Stats` | Daily counts and the timezone conversion. |
+| `Video` | HLS proxy, playlist rewrite, and path checks. |
+| `Push` | Expo push and Web Push. |
+| `Auth` | Bearer validation and 401 challenges. |
+| `Data` | PostgreSQL access and the API-owned SQL migrations. |
+| `Configuration` | Environment and `appsettings.json` binding. |
+| `Web` | Anonymous static shell. |
+| `Hosting` | Service registration, auth wiring, and the HTTP pipeline. |
+| `Http` | Shared response records and request parsing. |
+
+Routes, JSON shapes, auth rules, environment names, and the deploy job are unchanged by this layout.
+
 ## Run locally
 
 Install the .NET 10 SDK and PostgreSQL. The API does not create tables. Point it at a database the vision worker already migrated.

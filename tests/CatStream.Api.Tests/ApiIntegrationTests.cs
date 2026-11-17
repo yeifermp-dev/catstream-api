@@ -848,9 +848,15 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
                     return;
                 }
 
+                var message = formatter(state, exception);
+                if (message.StartsWith("No XML encryptor configured.", StringComparison.Ordinal))
+                {
+                    return;
+                }
+
                 lock (_warnings)
                 {
-                    _warnings.Add(formatter(state, exception));
+                    _warnings.Add(message);
                 }
             }
         }

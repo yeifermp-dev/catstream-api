@@ -1,12 +1,5 @@
-using System.Diagnostics;
-using System.Net;
 using System.Text.Json;
 using CatStream.Api;
-using Microsoft.AspNetCore.Authentication;
-using Microsoft.AspNetCore.Authentication.JwtBearer;
-using Microsoft.AspNetCore.Authorization;
-using Microsoft.AspNetCore.Diagnostics;
-using Microsoft.Identity.Web;
 using Npgsql;
 
 BindAddress.ApplyProcessDefault();
@@ -40,189 +33,18 @@ if (PushSchema.IsMigrateCommand(args) || settings.MigrateOnStartup)
     }
 }
 
-builder.Services.AddSingleton(settings);
-builder.Services.ConfigureHttpJsonOptions(options =>
-{
-    options.SerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.CamelCase;
-});
-
-if (settings.ConnectionString is not null)
-{
-    builder.Services.AddSingleton(NpgsqlDataSource.Create(settings.ConnectionString));
-}
-
-builder.Services.AddSingleton(sp => new StreamCatalog(sp.GetService<NpgsqlDataSource>()));
-builder.Services.AddHttpClient<VideoProxy>(client =>
-{
-    client.Timeout = TimeSpan.FromSeconds(30);
-}).ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
-{
-    AllowAutoRedirect = false,
-    UseCookies = false,
-    AutomaticDecompression = DecompressionMethods.None,
-});
-if (settings.Push.Enabled)
-{
-    builder.Services.AddHttpClient<ExpoPushClient>(client =>
-    {
-        client.BaseAddress = new Uri(ExpoPushClient.BaseUrl);
-        client.Timeout = TimeSpan.FromSeconds(20);
-    }).ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
-    {
-        AllowAutoRedirect = false,
-        AutomaticDecompression = DecompressionMethods.All,
-    });
-}
-
-if (settings.WebPush.Enabled)
-{
-    builder.Services.AddHttpClient("web-push", client => client.Timeout = TimeSpan.FromSeconds(15))
-        .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
-        {
-            AllowAutoRedirect = false,
-            UseCookies = false,
-            AutomaticDecompression = DecompressionMethods.None,
-        });
-    builder.Services.AddSingleton<IWebPushSender>(sp => new WebPushClientSender(
-        sp.GetRequiredService<IHttpClientFactory>().CreateClient("web-push"),
-        sp.GetRequiredService<CatStreamSettings>().WebPush));
-}
-
-if (settings.Push.Enabled || settings.WebPush.Enabled)
-{
-    builder.Services.AddSingleton(sp => new PushNotifier(
-        sp.GetService<NpgsqlDataSource>(),
-        settings.Push.Enabled ? sp.GetRequiredService<ExpoPushClient>() : null,
-        sp.GetRequiredService<CatStreamSettings>(),
-        sp.GetRequiredService<ILogger<PushNotifier>>(),
-        settings.WebPush.Enabled ? sp.GetRequiredService<IWebPushSender>() : null));
-    builder.Services.AddHostedService<PushWorker>();
-}
-if (settings.CorsOrigins.Count > 0)
-{
-    builder.Services.AddCors(options =>
-    {
-        options.AddDefaultPolicy(policy =>
-            policy.WithOrigins([.. settings.CorsOrigins])
-                .WithHeaders("authorization")
-                .AllowAnyMethod()
-                .AllowCredentials());
-    });
-}
-
-if (settings.EntraJwt.Enabled)
-{
-    var authentication = builder.Services.AddAuthentication(EntraBearer.Scheme);
-    EntraBearer.Add(authentication, settings.EntraJwt);
-}
-else if (settings.Auth.EntraEnabled)
-{
-    builder.Configuration["AzureAd:Instance"] = "https://login.microsoftonline.com/";
-    builder.Configuration["AzureAd:TenantId"] = settings.Auth.TenantId;
-    builder.Configuration["AzureAd:ClientId"] = settings.Auth.ClientId ?? settings.Auth.Audience;
-    builder.Configuration["AzureAd:Audience"] = settings.Auth.Audience;
-    builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
-        .AddMicrosoftIdentityWebApi(builder.Configuration.GetSection("AzureAd"));
-    builder.Services.PostConfigure<JwtBearerOptions>(JwtBearerDefaults.AuthenticationScheme, options =>
-    {
-        options.Events ??= new JwtBearerEvents();
-        options.Events.OnChallenge = async context =>
-        {
-            context.HandleResponse();
-            if (context.HttpContext.Items[ApiAuth.ReasonItem] is not string)
-            {
-                ApiAuth.SetReason(context.HttpContext, context.Request.Headers.ContainsKey("Authorization") ? "invalid token" : "no header");
-            }
-
-            await ApiAuth.WriteUnauthorizedAsync(context.HttpContext, context.HttpContext.RequestServices.GetRequiredService<ILoggerFactory>());
-        };
-        options.Events.OnForbidden = async context =>
-        {
-            context.Response.StatusCode = StatusCodes.Status403Forbidden;
-            await context.Response.WriteAsJsonAsync(new { error = "unauthorized" }, context.HttpContext.RequestAborted);
-        };
-    });
-}
-else
-{
-    builder.Services.AddAuthentication(EntraBearer.Scheme)
-        .AddScheme<AuthenticationSchemeOptions, ClosedAuthenticationHandler>(EntraBearer.Scheme, _ => { });
-}
-
-builder.Services.AddAuthorization(options =>
-{
-    var builderPolicy = settings.EntraJwt.Enabled || !settings.Auth.EntraEnabled
-        ? new AuthorizationPolicyBuilder(EntraBearer.Scheme)
-        : new AuthorizationPolicyBuilder();
-    options.FallbackPolicy = builderPolicy.RequireAuthenticatedUser().Build();
-});
-
+CatStreamServices.Add(builder, settings);
+CatStreamAuthentication.Add(builder, settings);
 builder.WebHost.ConfigureKestrel(options => options.AddServerHeader = false);
 
 var app = builder.Build();
-app.Logger.LogInformation(
-    "auth mode: entra bearer is the only auth mode ({State}); push {Push}; webpush {WebPush}",
-    settings.EntraJwt.Enabled ? "on" : "off",
-    settings.Push.Enabled ? "on" : "off",
-    settings.WebPush.Enabled ? "on" : "off");
-if (!settings.EntraJwt.Enabled && !settings.Auth.EntraEnabled)
-{
-    app.Logger.LogInformation(
-        "entra bearer is the only auth mode and it is not configured; protected routes return 401. Set CATSTREAM_ENTRA_TENANT_ID and CATSTREAM_ENTRA_API_AUDIENCE.");
-}
-
+CatStreamAuthentication.LogMode(app, settings);
 if (settings.ConnectionString is not null)
 {
     await PushSchema.EnsureCorrectionsAsync(app.Services.GetRequiredService<NpgsqlDataSource>(), app.Logger);
 }
 
-app.Use(async (context, next) =>
-{
-    var started = Stopwatch.GetTimestamp();
-    try
-    {
-        await next();
-    }
-    finally
-    {
-        var logger = context.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("CatStream.Request");
-        logger.LogInformation(
-            "request {Method} {Path} {StatusCode} {ElapsedMs}",
-            context.Request.Method,
-            context.Request.Path.Value,
-            context.Response.StatusCode,
-            Stopwatch.GetElapsedTime(started).TotalMilliseconds);
-    }
-});
-
-app.UseExceptionHandler(new ExceptionHandlerOptions
-{
-    ExceptionHandler = async context =>
-    {
-        if (context.Response.HasStarted)
-        {
-            return;
-        }
-
-        var feature = context.Features.Get<IExceptionHandlerFeature>();
-        var logger = context.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("CatStream");
-        logger.LogError(feature?.Error, "request failed");
-        context.Response.StatusCode = StatusCodes.Status500InternalServerError;
-        await context.Response.WriteAsJsonAsync(new { error = "internal error" });
-    },
-});
-
-app.UseJsonApiErrors();
-if (settings.CorsOrigins.Count > 0)
-{
-    app.UseCors();
-}
-
-// The shell is anonymous so the browser can load it before sign-in.
-app.UseCatStreamWeb(settings);
-app.UseAuthentication();
-app.UseAuthorization();
-app.MapCatStream();
+CatStreamPipeline.Use(app, settings);
 app.Run();
 
 public partial class Program;
