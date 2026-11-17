@@ -1,12 +1,6 @@
-using System.Net;
-using System.Security.Cryptography;
 using CatStream.Api;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Configuration;
-using Microsoft.Extensions.Logging.Abstractions;
-using Microsoft.Extensions.Primitives;
-using Microsoft.IdentityModel.JsonWebTokens;
-using Microsoft.IdentityModel.Tokens;
 using Npgsql;
 
 namespace CatStream.Api.Tests;
@@ -19,12 +13,9 @@ public class AuthConfigTests
         var settings = CatStreamSettings.Load(Config(
             ("AZURE_TENANT_ID", "<TENANT_ID>"),
             ("AZURE_CLIENT_ID", "<CLIENT_ID>"),
-            ("AZURE_AUDIENCE", "api://<CLIENT_ID>"),
-            ("CATSTREAM_CF_ACCESS_TEAM", "<CF_ACCESS_TEAM>"),
-            ("CATSTREAM_CF_ACCESS_AUD", "<CF_ACCESS_AUD>")));
+            ("AZURE_AUDIENCE", "api://<CLIENT_ID>")));
 
         Assert.False(settings.Auth.EntraEnabled);
-        Assert.False(settings.Auth.CloudflareEnabled);
         Assert.Equal(["cam1", "cam2"], settings.VideoCameraIds.OrderBy(id => id, StringComparer.Ordinal));
         Assert.Equal(TimeSpan.FromSeconds(30), settings.StatusMaxAge);
         Assert.Equal("http://localhost:8888", settings.MediaMtxBaseUrl);
@@ -64,69 +55,6 @@ public class AuthConfigTests
         var missing = Config(("CATSTREAM_ENTRA_ENABLED", "true"));
         var error = Assert.Throws<InvalidOperationException>(() => CatStreamSettings.LoadAuth(missing));
         Assert.Contains("tenant id", error.Message, StringComparison.OrdinalIgnoreCase);
-    }
-
-    [Fact]
-    public void CloudflareAccessRequiresTeamAndAudience()
-    {
-        var enabled = CatStreamSettings.LoadAuth(Config(
-            ("CATSTREAM_CF_ACCESS_TEAM", "example"),
-            ("CATSTREAM_CF_ACCESS_AUD", "audience-placeholder")));
-        Assert.True(enabled.CloudflareEnabled);
-        Assert.Equal("example.cloudflareaccess.com", enabled.CloudflareTeamHost);
-        Assert.Equal("audience-placeholder", enabled.CloudflareAudience);
-
-        var host = CatStreamSettings.LoadAuth(Config(
-            ("CATSTREAM_CF_ACCESS_TEAM", "https://example.cloudflareaccess.com"),
-            ("CATSTREAM_CF_ACCESS_AUD", "audience-placeholder")));
-        Assert.Equal("example.cloudflareaccess.com", host.CloudflareTeamHost);
-
-        Assert.Throws<InvalidOperationException>(() => CatStreamSettings.LoadAuth(Config(
-            ("CATSTREAM_CF_ACCESS_TEAM", "example"))));
-        Assert.Throws<InvalidOperationException>(() => CatStreamSettings.LoadAuth(Config(
-            ("CATSTREAM_CF_ACCESS_TEAM", "api.example.com"),
-            ("CATSTREAM_CF_ACCESS_AUD", "audience-placeholder"))));
-    }
-
-    [Fact]
-    public async Task CloudflareValidatorChecksTheTeamToken()
-    {
-        using var rsa = RSA.Create(2048);
-        var jwks = Jwks(rsa);
-        var handler = new StubHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
-        {
-            Content = new StringContent(jwks),
-        });
-        var auth = new AuthSettings(false, null, null, null, true, "example.cloudflareaccess.com", "audience-placeholder");
-        var validator = new CloudflareAccessValidator(new HttpClient(handler), auth, NullLogger<CloudflareAccessValidator>.Instance);
-
-        var token = new JsonWebTokenHandler().CreateToken(new SecurityTokenDescriptor
-        {
-            Issuer = "https://example.cloudflareaccess.com",
-            Audience = "audience-placeholder",
-            Expires = DateTime.UtcNow.AddMinutes(5),
-            SigningCredentials = new SigningCredentials(new RsaSecurityKey(rsa) { KeyId = "k1" }, SecurityAlgorithms.RsaSha256),
-        });
-
-        Assert.True(await validator.IsValidAsync(token, CancellationToken.None));
-
-        var wrongAudience = new JsonWebTokenHandler().CreateToken(new SecurityTokenDescriptor
-        {
-            Issuer = "https://example.cloudflareaccess.com",
-            Audience = "other-audience",
-            Expires = DateTime.UtcNow.AddMinutes(5),
-            SigningCredentials = new SigningCredentials(new RsaSecurityKey(rsa) { KeyId = "k1" }, SecurityAlgorithms.RsaSha256),
-        });
-        Assert.False(await validator.IsValidAsync(wrongAudience, CancellationToken.None));
-        Assert.False(await validator.IsValidAsync(null, CancellationToken.None));
-        Assert.False(await validator.IsValidAsync("not a jwt", CancellationToken.None));
-        Assert.False(await validator.IsValidAsync("aaa.bbb", CancellationToken.None));
-
-        var disabled = new CloudflareAccessValidator(
-            new HttpClient(handler),
-            AuthSettings.Disabled,
-            NullLogger<CloudflareAccessValidator>.Instance);
-        Assert.True(await disabled.IsValidAsync(null, CancellationToken.None));
     }
 
     [Fact]
@@ -191,31 +119,6 @@ public class AuthConfigTests
         var error = Assert.Throws<InvalidOperationException>(() => CatStreamSettings.Load(Config(
             ("CATSTREAM_CORS_ORIGINS", "*"))));
         Assert.Contains("origin", error.Message, StringComparison.OrdinalIgnoreCase);
-    }
-
-    [Fact]
-    public void AccessTokenPrefersTheOriginAssertionHeader()
-    {
-        var headers = new HeaderDictionary
-        {
-            ["cf-access-token"] = "client-token",
-            ["Cf-Access-Jwt-Assertion"] = "assertion-token",
-        };
-        Assert.Equal("assertion-token", AccessToken.Read(headers));
-
-        var clientOnly = new HeaderDictionary
-        {
-            ["cf-access-token"] = " client-token ",
-        };
-        Assert.Equal("client-token", AccessToken.Read(clientOnly));
-
-        var duplicated = new HeaderDictionary
-        {
-            ["Cf-Access-Jwt-Assertion"] = new StringValues(["one", "two"]),
-            ["cf-access-token"] = "client-token",
-        };
-        Assert.Null(AccessToken.Read(duplicated));
-        Assert.Null(AccessToken.Read(new HeaderDictionary()));
     }
 
     [Fact]
@@ -309,28 +212,4 @@ public class AuthConfigTests
         return new ConfigurationBuilder().AddInMemoryCollection(values.ToDictionary(pair => pair.Key, pair => pair.Value)).Build();
     }
 
-    private static string Jwks(RSA rsa)
-    {
-        var parameters = rsa.ExportParameters(false);
-        return "{\"keys\":[{\"kty\":\"RSA\",\"kid\":\"k1\",\"use\":\"sig\",\"alg\":\"RS256\",\"n\":\""
-            + Base64UrlEncoder.Encode(parameters.Modulus)
-            + "\",\"e\":\""
-            + Base64UrlEncoder.Encode(parameters.Exponent)
-            + "\"}]}";
-    }
-
-    private sealed class StubHandler : HttpMessageHandler
-    {
-        private readonly Func<HttpRequestMessage, HttpResponseMessage> _responder;
-
-        public StubHandler(Func<HttpRequestMessage, HttpResponseMessage> responder)
-        {
-            _responder = responder;
-        }
-
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-        {
-            return Task.FromResult(_responder(request));
-        }
-    }
 }

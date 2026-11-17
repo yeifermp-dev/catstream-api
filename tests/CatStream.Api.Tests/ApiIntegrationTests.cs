@@ -3,6 +3,7 @@ using System.Text.Json;
 using CatStream.Api;
 using Dapper;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.IdentityModel.Protocols;
 using Microsoft.IdentityModel.Protocols.OpenIdConnect;
 using Microsoft.AspNetCore.Builder;
@@ -482,13 +483,14 @@ public class ApiIntegrationTests
     }
 
     [Fact]
-    public async Task CloudflareAccessProtectsApiAndVideoButNotHealth()
+    public async Task UnconfiguredEntraClosesApiAndVideoButNotHealth()
     {
+        var logs = new List<string>();
         await using var factory = CreateFactory(
             _postgres.ConnectionString,
-            ("CATSTREAM_CF_ACCESS_TEAM", "example"),
-            ("CATSTREAM_CF_ACCESS_AUD", "audience-placeholder"),
             ("CATSTREAM_CORS_ORIGINS", "https://app.example.com"));
+        factory.OpenWhenUnauthenticated = false;
+        factory.InformationLogs = logs;
         using var client = factory.CreateClient();
 
         var health = await client.GetAsync("/health");
@@ -498,14 +500,18 @@ public class ApiIntegrationTests
         Assert.Equal(HttpStatusCode.Unauthorized, cameras.StatusCode);
         Assert.Equal("application/json", cameras.Content.Headers.ContentType?.MediaType);
         Assert.Equal("unauthorized", (await ReadAsync(cameras)).GetProperty("error").GetString());
+        Assert.Contains("Bearer", cameras.Headers.WwwAuthenticate.ToString(), StringComparison.Ordinal);
 
         var video = await client.GetAsync("/api/video/cam1/index.m3u8");
         Assert.Equal(HttpStatusCode.Unauthorized, video.StatusCode);
+        Assert.Contains(logs, line => line.Contains("entra bearer is the only auth mode and it is not configured", StringComparison.Ordinal));
+        Assert.Contains(logs, line => line.Contains("CATSTREAM_ENTRA_TENANT_ID", StringComparison.Ordinal));
+        Assert.Contains(logs, line => line.Contains("CATSTREAM_ENTRA_API_AUDIENCE", StringComparison.Ordinal));
 
         var preflight = new HttpRequestMessage(HttpMethod.Options, "/api/cameras");
         preflight.Headers.Add("Origin", "https://app.example.com");
         preflight.Headers.Add("Access-Control-Request-Method", "GET");
-        preflight.Headers.Add("Access-Control-Request-Headers", "authorization,cf-access-token,CF-Access-Client-Id,CF-Access-Client-Secret");
+        preflight.Headers.Add("Access-Control-Request-Headers", "authorization");
         var cors = await client.SendAsync(preflight);
         Assert.Equal(HttpStatusCode.NoContent, cors.StatusCode);
         Assert.Equal("https://app.example.com", cors.Headers.GetValues("Access-Control-Allow-Origin").Single());
@@ -513,9 +519,6 @@ public class ApiIntegrationTests
         Assert.Equal("true", cors.Headers.GetValues("Access-Control-Allow-Credentials").Single());
         var allowHeaders = string.Join(',', cors.Headers.GetValues("Access-Control-Allow-Headers"));
         Assert.Contains("authorization", allowHeaders, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("cf-access-token", allowHeaders, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("cf-access-client-id", allowHeaders, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("cf-access-client-secret", allowHeaders, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -664,18 +667,38 @@ public class ApiIntegrationTests
 public sealed class ApiFactory : WebApplicationFactory<Program>
 {
     private readonly Dictionary<string, string?> _settings;
-    private readonly HttpMessageHandler? _cloudflareHandler;
     private readonly List<string>? _warnings;
 
     public HttpMessageHandler? EntraMetadata { get; set; }
 
     public List<string>? InformationLogs { get; set; }
 
-    public ApiFactory(Dictionary<string, string?> settings, HttpMessageHandler? cloudflareHandler = null, List<string>? warnings = null)
+    public bool OpenWhenUnauthenticated { get; set; } = true;
+
+    public ApiFactory(Dictionary<string, string?> settings, List<string>? warnings = null)
     {
         _settings = settings;
-        _cloudflareHandler = cloudflareHandler;
         _warnings = warnings;
+    }
+
+    private static bool RequiresAuthentication(IReadOnlyDictionary<string, string?> settings)
+    {
+        if (string.Equals(Value(settings, "CATSTREAM_ENTRA_ENABLED"), "true", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return HasValue(settings, "CATSTREAM_ENTRA_TENANT_ID") && HasValue(settings, "CATSTREAM_ENTRA_API_AUDIENCE");
+    }
+
+    private static bool HasValue(IReadOnlyDictionary<string, string?> settings, string key)
+    {
+        return settings.TryGetValue(key, out var value) && !string.IsNullOrWhiteSpace(value);
+    }
+
+    private static string? Value(IReadOnlyDictionary<string, string?> settings, string key)
+    {
+        return settings.TryGetValue(key, out var value) ? value : null;
     }
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
@@ -688,25 +711,20 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
             }
         }
 
-        var cloudflareHandler = _cloudflareHandler;
         var warnings = _warnings;
         var entraMetadata = EntraMetadata;
         var information = InformationLogs;
-        if (cloudflareHandler is null && warnings is null && entraMetadata is null && information is null)
+        var open = OpenWhenUnauthenticated && !RequiresAuthentication(_settings);
+        if (!open && warnings is null && entraMetadata is null && information is null)
         {
             return;
         }
 
         builder.ConfigureTestServices(services =>
         {
-            if (cloudflareHandler is not null)
+            if (open)
             {
-                var existing = services.Single(descriptor => descriptor.ServiceType == typeof(CloudflareAccessValidator));
-                services.Remove(existing);
-                services.AddSingleton(sp => new CloudflareAccessValidator(
-                    new HttpClient(cloudflareHandler, disposeHandler: false),
-                    sp.GetRequiredService<CatStreamSettings>().Auth,
-                    sp.GetRequiredService<ILogger<CloudflareAccessValidator>>()));
+                services.PostConfigure<AuthorizationOptions>(options => options.FallbackPolicy = null);
             }
 
             if (entraMetadata is not null)

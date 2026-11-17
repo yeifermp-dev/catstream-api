@@ -79,39 +79,41 @@ public class PushTests
     {
         await _postgres.ResetAsync();
         using var rsa = RSA.Create(2048);
-        var handler = new StubHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
-        {
-            Content = new StringContent(Jwks(rsa)),
-        });
+        const string tenant = "00000000-0000-0000-0000-000000000000";
+        const string audience = "api://00000000-0000-0000-0000-000000000001";
+        var issuer = "https://login.microsoftonline.com/" + tenant + "/v2.0";
         var token = new JsonWebTokenHandler().CreateToken(new SecurityTokenDescriptor
         {
-            Issuer = "https://example.cloudflareaccess.com",
-            Audience = "audience-placeholder",
+            Issuer = issuer,
+            Audience = audience,
             Expires = DateTime.UtcNow.AddMinutes(5),
+            Claims = new Dictionary<string, object> { ["scp"] = "CatStream.Access", ["sub"] = "subscriber-a" },
             SigningCredentials = new SigningCredentials(new RsaSecurityKey(rsa) { KeyId = "k1" }, SecurityAlgorithms.RsaSha256),
         });
-        await using var factory = Factory(handler,
-            ("CATSTREAM_CF_ACCESS_TEAM", "example"),
-            ("CATSTREAM_CF_ACCESS_AUD", "audience-placeholder"));
+        await using var factory = Factory(
+            ("CATSTREAM_ENTRA_TENANT_ID", tenant),
+            ("CATSTREAM_ENTRA_API_AUDIENCE", audience));
+        factory.EntraMetadata = MetadataHandler(rsa, issuer);
         using var client = factory.CreateClient();
 
         var anonymous = await client.PostAsJsonAsync("/api/push/tokens", new { token = SampleToken, platform = "ios" });
         Assert.Equal(HttpStatusCode.Unauthorized, anonymous.StatusCode);
         Assert.Equal("unauthorized", (await ReadAsync(anonymous)).GetProperty("error").GetString());
+        Assert.Contains("Bearer", anonymous.Headers.WwwAuthenticate.ToString(), StringComparison.Ordinal);
 
         var cookie = new HttpRequestMessage(HttpMethod.Delete, "/api/push/tokens/" + Uri.EscapeDataString(SampleToken));
-        cookie.Headers.TryAddWithoutValidation("Cookie", "CF_Authorization=" + token);
+        cookie.Headers.TryAddWithoutValidation("Cookie", "session=" + token);
         Assert.Equal(HttpStatusCode.Unauthorized, (await client.SendAsync(cookie)).StatusCode);
 
         var registered = new HttpRequestMessage(HttpMethod.Post, "/api/push/tokens")
         {
             Content = JsonContent.Create(new { token = SampleToken, platform = "android" }),
         };
-        registered.Headers.TryAddWithoutValidation("cf-access-token", token);
+        registered.Headers.TryAddWithoutValidation("Authorization", "Bearer " + token);
         Assert.Equal(HttpStatusCode.NoContent, (await client.SendAsync(registered)).StatusCode);
 
         var removed = new HttpRequestMessage(HttpMethod.Delete, "/api/push/tokens/" + Uri.EscapeDataString(SampleToken));
-        removed.Headers.TryAddWithoutValidation("Cf-Access-Jwt-Assertion", token);
+        removed.Headers.TryAddWithoutValidation("Authorization", "Bearer " + token);
         Assert.Equal(HttpStatusCode.NoContent, (await client.SendAsync(removed)).StatusCode);
         Assert.Null(await PlatformAsync(SampleToken));
     }
@@ -276,7 +278,7 @@ public class PushTests
         Assert.Equal("cam1", sent[0].GetProperty("data").GetProperty("cameraId").GetString());
     }
 
-    private ApiFactory Factory(HttpMessageHandler? cloudflare = null, params (string Key, string? Value)[] extra)
+    private ApiFactory Factory(params (string Key, string? Value)[] extra)
     {
         var settings = new Dictionary<string, string?>
         {
@@ -289,7 +291,26 @@ public class PushTests
             settings[key] = value;
         }
 
-        return new ApiFactory(settings, cloudflare);
+        return new ApiFactory(settings);
+    }
+
+    private static HttpMessageHandler MetadataHandler(RSA rsa, string issuer)
+    {
+        var jwks = Jwks(rsa);
+        var metadata = "{\"issuer\":\"" + issuer
+            + "\",\"jwks_uri\":\"" + issuer + "/keys"
+            + "\",\"authorization_endpoint\":\"" + issuer + "/authorize"
+            + "\",\"token_endpoint\":\"" + issuer + "/token"
+            + "\",\"response_types_supported\":[\"id_token\"],\"subject_types_supported\":[\"pairwise\"],\"id_token_signing_alg_values_supported\":[\"RS256\"]}";
+        return new StubHandler(request =>
+        {
+            var path = request.RequestUri?.AbsolutePath ?? "";
+            var body = path.Contains("openid-configuration", StringComparison.Ordinal) ? metadata : jwks;
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(body, Encoding.UTF8, "application/json"),
+            };
+        });
     }
 
     private PollScope Poller(params (string Key, string? Value)[] extra)

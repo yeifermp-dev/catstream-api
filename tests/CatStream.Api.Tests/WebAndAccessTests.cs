@@ -1,9 +1,6 @@
 using System.Net;
-using System.Security.Cryptography;
 using System.Text.Json;
 using CatStream.Api;
-using Microsoft.IdentityModel.JsonWebTokens;
-using Microsoft.IdentityModel.Tokens;
 
 namespace CatStream.Api.Tests;
 
@@ -100,30 +97,10 @@ public class WebAndAccessTests
     public async Task ShellStaysAnonymousWhenApiAuthIsEnabled()
     {
         var root = Directory.CreateTempSubdirectory("catstream-web-").FullName;
-        ApiFactory? cloudflare = null;
         ApiFactory? entra = null;
         try
         {
             await WriteExportAsync(root);
-            cloudflare = CreateFactory(
-                ("CATSTREAM_WEB_ROOT", root),
-                ("CATSTREAM_CF_ACCESS_TEAM", "example"),
-                ("CATSTREAM_CF_ACCESS_AUD", "audience-placeholder"));
-            using (var client = cloudflare.CreateClient())
-            {
-                var index = await client.GetAsync("/");
-                Assert.Equal(HttpStatusCode.OK, index.StatusCode);
-                Assert.Contains("<title>index</title>", await index.Content.ReadAsStringAsync(), StringComparison.Ordinal);
-
-                var api = await client.GetAsync("/api/cameras");
-                Assert.Equal(HttpStatusCode.Unauthorized, api.StatusCode);
-                Assert.Equal("unauthorized", (await ReadAsync(api)).GetProperty("error").GetString());
-
-                var health = await client.GetAsync("/health");
-                Assert.Equal(HttpStatusCode.ServiceUnavailable, health.StatusCode);
-                Assert.Equal("degraded", (await ReadAsync(health)).GetProperty("status").GetString());
-            }
-
             entra = CreateFactory(
                 ("CATSTREAM_WEB_ROOT", root),
                 ("CATSTREAM_ENTRA_ENABLED", "true"),
@@ -139,11 +116,6 @@ public class WebAndAccessTests
         }
         finally
         {
-            if (cloudflare is not null)
-            {
-                await cloudflare.DisposeAsync();
-            }
-
             if (entra is not null)
             {
                 await entra.DisposeAsync();
@@ -205,73 +177,6 @@ public class WebAndAccessTests
     }
 
     [Fact]
-    public async Task CfAccessTokenIsAcceptedAndStaysStrict()
-    {
-        using var rsa = RSA.Create(2048);
-        var jwks = Jwks(rsa);
-        var handler = new RecordingHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
-        {
-            Content = new StringContent(jwks),
-        });
-        var token = Token(rsa, "audience-placeholder");
-        var wrongAudience = Token(rsa, "other-audience");
-        await using var factory = CreateFactory(
-            handler,
-            ("CATSTREAM_CF_ACCESS_TEAM", "example"),
-            ("CATSTREAM_CF_ACCESS_AUD", "audience-placeholder"));
-        using var client = factory.CreateClient();
-
-        var missing = await client.GetAsync("/api/cameras");
-        Assert.Equal(HttpStatusCode.Unauthorized, missing.StatusCode);
-        Assert.Equal("unauthorized", (await ReadAsync(missing)).GetProperty("error").GetString());
-
-        var fromClientHeader = new HttpRequestMessage(HttpMethod.Get, "/api/cameras");
-        fromClientHeader.Headers.TryAddWithoutValidation("cf-access-token", token);
-        var accepted = await client.SendAsync(fromClientHeader);
-        Assert.Equal(HttpStatusCode.ServiceUnavailable, accepted.StatusCode);
-        Assert.Equal("database unavailable", (await ReadAsync(accepted)).GetProperty("error").GetString());
-
-        var fromAssertion = new HttpRequestMessage(HttpMethod.Get, "/api/events?limit=0");
-        fromAssertion.Headers.TryAddWithoutValidation("Cf-Access-Jwt-Assertion", token);
-        var assertion = await client.SendAsync(fromAssertion);
-        Assert.Equal(HttpStatusCode.BadRequest, assertion.StatusCode);
-        Assert.Equal("application/json", assertion.Content.Headers.ContentType?.MediaType);
-        Assert.Equal("limit must be between 1 and 200", (await ReadAsync(assertion)).GetProperty("error").GetString());
-
-        var query = await client.GetAsync("/api/cameras?cf-access-token=" + Uri.EscapeDataString(token));
-        Assert.Equal(HttpStatusCode.Unauthorized, query.StatusCode);
-        Assert.Equal("unauthorized", (await ReadAsync(query)).GetProperty("error").GetString());
-
-        var cookie = new HttpRequestMessage(HttpMethod.Get, "/api/cameras");
-        cookie.Headers.TryAddWithoutValidation("Cookie", "CF_Authorization=" + token);
-        var cookieResponse = await client.SendAsync(cookie);
-        Assert.Equal(HttpStatusCode.Unauthorized, cookieResponse.StatusCode);
-
-        var serviceToken = new HttpRequestMessage(HttpMethod.Get, "/api/cameras");
-        serviceToken.Headers.TryAddWithoutValidation("CF-Access-Client-Id", "client-id-placeholder");
-        serviceToken.Headers.TryAddWithoutValidation("CF-Access-Client-Secret", "client-secret-placeholder");
-        Assert.Equal(HttpStatusCode.Unauthorized, (await client.SendAsync(serviceToken)).StatusCode);
-
-        var overridden = new HttpRequestMessage(HttpMethod.Get, "/api/cameras");
-        overridden.Headers.TryAddWithoutValidation("Cf-Access-Jwt-Assertion", "aaa.bbb.ccc");
-        overridden.Headers.TryAddWithoutValidation("cf-access-token", token);
-        var rejected = await client.SendAsync(overridden);
-        Assert.Equal(HttpStatusCode.Unauthorized, rejected.StatusCode);
-        Assert.Equal("unauthorized", (await ReadAsync(rejected)).GetProperty("error").GetString());
-
-        var other = new HttpRequestMessage(HttpMethod.Get, "/api/cameras");
-        other.Headers.TryAddWithoutValidation("cf-access-token", wrongAudience);
-        Assert.Equal(HttpStatusCode.Unauthorized, (await client.SendAsync(other)).StatusCode);
-
-        Assert.NotEmpty(handler.Urls);
-        Assert.All(handler.Urls, uri =>
-        {
-            Assert.EndsWith(".cloudflareaccess.com", uri.Host, StringComparison.OrdinalIgnoreCase);
-            Assert.Equal("/cdn-cgi/access/certs", uri.AbsolutePath);
-        });
-    }
-
-    [Fact]
     public async Task ApiRoutesReturnJsonErrors()
     {
         await using var factory = CreateFactory();
@@ -287,10 +192,9 @@ public class WebAndAccessTests
         Assert.Equal("application/json", bad.Content.Headers.ContentType?.MediaType);
         Assert.Equal("limit must be between 1 and 200", (await ReadAsync(bad)).GetProperty("error").GetString());
 
-        await using var cloudflare = CreateFactory(
-            ("CATSTREAM_CF_ACCESS_TEAM", "example"),
-            ("CATSTREAM_CF_ACCESS_AUD", "audience-placeholder"));
-        using var locked = cloudflare.CreateClient();
+        await using var lockedFactory = CreateFactory();
+        lockedFactory.OpenWhenUnauthenticated = false;
+        using var locked = lockedFactory.CreateClient();
         var denied = await locked.GetAsync("/api/events");
         Assert.Equal(HttpStatusCode.Unauthorized, denied.StatusCode);
         Assert.Equal("application/json", denied.Content.Headers.ContentType?.MediaType);
@@ -299,20 +203,10 @@ public class WebAndAccessTests
 
     private static ApiFactory CreateFactory(params (string Key, string? Value)[] extra)
     {
-        return CreateFactory(cloudflare: null, warnings: null, extra);
+        return CreateFactory(null, extra);
     }
 
-    private static ApiFactory CreateFactory(List<string> warnings, params (string Key, string? Value)[] extra)
-    {
-        return CreateFactory(cloudflare: null, warnings, extra);
-    }
-
-    private static ApiFactory CreateFactory(HttpMessageHandler cloudflare, params (string Key, string? Value)[] extra)
-    {
-        return CreateFactory(cloudflare, warnings: null, extra);
-    }
-
-    private static ApiFactory CreateFactory(HttpMessageHandler? cloudflare, List<string>? warnings, params (string Key, string? Value)[] extra)
+    private static ApiFactory CreateFactory(List<string>? warnings, params (string Key, string? Value)[] extra)
     {
         var settings = new Dictionary<string, string?>
         {
@@ -324,7 +218,7 @@ public class WebAndAccessTests
             settings[key] = value;
         }
 
-        return new ApiFactory(settings, cloudflare, warnings);
+        return new ApiFactory(settings, warnings);
     }
 
     private static async Task WriteExportAsync(string root)
@@ -356,42 +250,4 @@ public class WebAndAccessTests
         return document.RootElement.Clone();
     }
 
-    private static string Token(RSA rsa, string audience)
-    {
-        return new JsonWebTokenHandler().CreateToken(new SecurityTokenDescriptor
-        {
-            Issuer = "https://example.cloudflareaccess.com",
-            Audience = audience,
-            Expires = DateTime.UtcNow.AddMinutes(5),
-            SigningCredentials = new SigningCredentials(new RsaSecurityKey(rsa) { KeyId = "k1" }, SecurityAlgorithms.RsaSha256),
-        });
-    }
-
-    private static string Jwks(RSA rsa)
-    {
-        var parameters = rsa.ExportParameters(false);
-        return "{\"keys\":[{\"kty\":\"RSA\",\"kid\":\"k1\",\"use\":\"sig\",\"alg\":\"RS256\",\"n\":\""
-            + Base64UrlEncoder.Encode(parameters.Modulus)
-            + "\",\"e\":\""
-            + Base64UrlEncoder.Encode(parameters.Exponent)
-            + "\"}]}";
-    }
-
-    private sealed class RecordingHandler : HttpMessageHandler
-    {
-        private readonly Func<HttpRequestMessage, HttpResponseMessage> _responder;
-
-        public RecordingHandler(Func<HttpRequestMessage, HttpResponseMessage> responder)
-        {
-            _responder = responder;
-        }
-
-        public List<Uri> Urls { get; } = [];
-
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-        {
-            Urls.Add(request.RequestUri!);
-            return Task.FromResult(_responder(request));
-        }
-    }
 }
